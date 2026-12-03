@@ -1,0 +1,22 @@
+{
+  "name": "relay-publish-system",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "本地多通道记录转发服务 + 分组规格发布工具（SQLite 持久化，不丢不重不乱序）",
+  "scripts": {
+    "start": "tsx scripts/dev-up.ts",
+    "stop": "tsx scripts/dev-down.ts",
+    "start:receiver": "tsx src/receiver/server.ts",
+    "start:forwarder": "tsx src/forwarder/server.ts",
+    "start:publisher": "tsx src/publisher/server.ts",
+    "cli": "tsx src/cli/index.ts",
+    "typecheck": "tsc --noEmit",
+    "verify": "tsx scripts/verify.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

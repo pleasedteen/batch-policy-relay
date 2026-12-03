@@ -1,0 +1,77 @@
+// 三端共享的类型定义
+
+/** 通道当前规格：每包记录数 */
+export interface Spec {
+  batchSize: number;
+}
+
+/** 转发服务记录 */
+export interface RecordRow {
+  id: number;
+  channel: string;
+  seq: number;
+  clientKey: string | null;
+  payload: string;
+}
+
+/** 在途/历史包的生命周期状态 */
+export type PacketState = 'inflight' | 'superseded' | 'acked';
+
+export interface PacketRow {
+  id: number;
+  packetKey: string;
+  channel: string;
+  specVersion: number;
+  /** 包内记录 seq，升序、连续 */
+  seqs: string; // JSON number[]
+  firstSeq: number;
+  lastSeq: number;
+  state: PacketState;
+  attempts: number;
+  nextSendAt: number;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 接收端整包收下的记录 */
+export interface AcceptedRecord {
+  channel: string;
+  seq: number;
+  packetKey: string;
+  payload: string;
+  acceptedAt: number;
+}
+
+/** 发布批次中的单项（一个通道一条） */
+export interface BatchItem {
+  id: number;
+  batchId: number;
+  channel: string;
+  fromSpec: number | null;
+  toSpec: number;
+  state: 'pending' | 'switching' | 'done' | 'failed';
+  attempts: number;
+  lastError: string | null;
+  updatedAt: number;
+}
+
+export interface BatchRow {
+  id: number;
+  kind: 'publish' | 'rollback';
+  groupName: string;
+  state: 'pending' | 'running' | 'paused' | 'done' | 'failed';
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 通用 HTTP 响应包壳 */
+export interface ApiOk<T> {
+  ok: true;
+  data: T;
+}
+export interface ApiErr {
+  ok: false;
+  error: string;
+}
+export type ApiResp<T> = ApiOk<T> | ApiErr;
