@@ -47,11 +47,11 @@ router.add('POST', '/channels/:channel/records/bulk', (params, body: { payloads?
  * 规格切换：新规格立即生效，在途旧包全部置 superseded，
  * 其记录在下一节拍按新规格重新组包；已 ACK 的包不受影响。
  */
-router.add('POST', '/channels/:channel/spec', (params, body: { batchSize: number }) => {
+router.add('POST', '/channels/:channel/spec', (params, body: { batchSize: number; opKey?: string }) => {
   const size = Number(body?.batchSize);
   if (!Number.isInteger(size) || size <= 0) throw new Error('batchSize must be a positive integer');
-  const r = store.applySpec(params.channel, size);
-  log('forwarder', `spec switch ${params.channel} -> batchSize=${size} v${r.specVersion}, superseded=${r.superseded}`);
+  const r = store.applySpec(params.channel, size, body?.opKey);
+  log('forwarder', `spec switch ${params.channel} -> batchSize=${size} v${r.specVersion}${r.replayed ? ' (idempotent replay)' : ''}, superseded=${r.superseded}`);
   void loop.tick();
   return { channel: params.channel, ...r };
 });

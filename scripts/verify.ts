@@ -1,6 +1,6 @@
 /**
  * 一键验证（npm run verify）：在独立 data 目录与端口上拉起三端，
- * 跑完 6 个带故障夹具的阶段并输出可读报告，目标 80 秒内完成（依赖安装时间另计）。
+ * 跑完 7 个带故障夹具的阶段并输出可读报告，目标 80 秒内完成（依赖安装时间另计）。
  *
  * 阶段：
  *  1. 基础语义：先落盘、凑满一包、手动 flush 尾部；不丢不重不乱序
@@ -9,14 +9,18 @@
  *  4. 三端独立重启：恢复后继续发布/回退/投递
  *  5. 回退：已切换服务回到各自发布前规格
  *  6. 有界性：续传位置检查不随历史/积压线性增长（EXPLAIN + 千条积压实测）
+ *  7. 崩溃窗口幂等：转发端已生效、发布端未记完即崩溃——重试接着完成原操作，
+ *     规格版本只推进一次、回退点只记/消一次；重启后立即提交的回退按同组顺序排队、
+ *     按前序发布实际切换恢复切换前规格；恢复后版本一致、后续批次可推进；doctor 一条命令核对
  */
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdtempSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { httpCall } from '../src/common/http.ts';
 import {
   startService, stopService, waitHealthy, waitFor, sleep, freshDir,
-  type Ports,
+  type Ports, type ServiceHandle,
 } from './harness.ts';
 
 const PORTS: Ports = { receiver: 8101, forwarder: 8102, publisher: 8103 };
@@ -89,6 +93,35 @@ async function waitBatchDone(batchId: number, timeout = 15000): Promise<any> {
     return p.batch.state === 'done' || p.batch.state === 'failed';
   }, timeout);
   return get<any>(P, `/batches/${batchId}/progress`);
+}
+
+/** 以子进程跑本地 doctor 命令（一条本地命令核对版本/批次进度/回退结果） */
+function runDoctor(waitSec = 0): { ok: boolean; stdout: string; code: number | null } {
+  const args = ['--import', 'tsx', join(process.cwd(), 'src/cli/index.ts'), 'doctor'];
+  if (waitSec > 0) args.push('--wait', String(waitSec));
+  const r = spawnSync(process.execPath, args, {
+    env: {
+      ...process.env,
+      DATA_DIR: ROOT,
+      RECEIVER_PORT: String(PORTS.receiver),
+      FORWARDER_PORT: String(PORTS.forwarder),
+      PUBLISHER_PORT: String(PORTS.publisher),
+      NODE_NO_WARNINGS: '1',
+    },
+    encoding: 'utf8',
+    timeout: 30000,
+  });
+  return { ok: r.status === 0, stdout: `${r.stdout}${r.stderr}`, code: r.status };
+}
+
+async function rollbackPoints(): Promise<any[]> {
+  return (await get<{ points: any[] }>(P, '/rollback-points')).points;
+}
+async function pointsOf(channel: string): Promise<any[]> {
+  return (await rollbackPoints()).filter((p) => p.channel === channel);
+}
+async function waitPublisherGone(handle: ServiceHandle): Promise<void> {
+  await waitFor('publisher 崩溃退出', async () => handle.proc.exitCode !== null, 8000);
 }
 
 async function main(): Promise<void> {
@@ -295,6 +328,177 @@ async function main(): Promise<void> {
   await waitFor('forwarder 盘上 heavy2 记录全部清空', async () =>
     (await fwdChannel('heavy2')).pendingRecords === 0 && (await fwdChannel('heavy2')).inflightPackets === 0, 20000);
 
+  // ---------- 阶段 7：转发端已生效、发布端未记完即崩溃的幂等恢复 ----------
+  section('阶段 7 崩溃窗口幂等：版本只推进一次、回退点只记/消一次、回退按组序排队');
+  // 全新组/通道，版本计数从 1 开始，便于精确断言“只推进一次”
+  await register('crashA', 'g4', 3);
+  await register('crashB', 'g4', 2);
+  await register('crashD', 'g4', 4);
+  await send('crashA', 3, 'ca');
+  await send('crashB', 2, 'cb');
+  await send('crashD', 4, 'cd');
+  await expectAccepted('crashA', 3, 'ca', '崩溃前基线');
+  await expectAccepted('crashB', 2, 'cb', '崩溃前基线');
+  await expectAccepted('crashD', 4, 'cd', '崩溃前基线');
+
+  // 7.1 发布崩溃窗口：crashA 的切换在转发端生效后、发布端记账前硬退出
+  const beforeA = await fwdChannel('crashA');
+  check('崩溃前 crashA 转发端规格版本为 v1', beforeA.specVersion === 1 && beforeA.batchSize === 3,
+    `v=${beforeA.specVersion}, size=${beforeA.batchSize}`);
+  await post(P, '/debug/fault', { crashAfterSpecChannel: 'crashA' });
+  const crashPub = await post<{ batchId: number }>(P, '/groups/g4/publish', {
+    items: [{ channel: 'crashA', toSpec: 5 }, { channel: 'crashB', toSpec: 4 }], note: '崩溃窗口夹具',
+  });
+  await waitPublisherGone(publisher2);
+  process.stdout.write('  [夹具] publisher 在 crashA 切换生效后崩溃（exit 42）\n');
+  // 转发端事实：规格已实际切到 5，版本 v2（只推进了一次）
+  await waitFor('转发端 crashA 已实际切到 size=5', async () => {
+    const c = await fwdChannel('crashA');
+    return c.batchSize === 5 && c.specVersion === 2;
+  }, 8000);
+  const fwdCrashed = await fwdChannel('crashA');
+  check('崩溃后转发端实际版本只推进一次（v1→v2）', fwdCrashed.specVersion === 2, `v=${fwdCrashed.specVersion}`);
+  // 停转发端再重启发布端：恢复重试在转发端离线期间无法完成，回退排队才可被确定性观测。
+  // 重启实例用 250ms 的慢节拍，并装上“批次结束冻结”夹具：崩溃发布一完成就冻结调度，
+  // 排队回退在夹具解除前不可能被物化/启动。
+  await stopService(forwarder3);
+  const publisher3 = startService('publisher', PORTS, ROOT, 250);
+  await waitHealthy(publisher3);
+  // 重启后立即提交回退：必须排在前序发布批次之后，且此刻不得物化
+  const rbQueued = await post<{ batchId: number }>(P, '/groups/g4/rollback', { note: '重启后立即提交的回退' });
+  await post(P, '/debug/fault', { holdAfterBatchId: crashPub.batchId });
+  await sleep(300);
+  const rbView = await get<any>(P, `/batches/${rbQueued.batchId}/progress`);
+  check('重启后立即提交的回退按同组顺序排队、未提前物化',
+    rbView.batch.materialized === 0 && rbView.total === 0 &&
+    (rbView.batch.state === 'pending' || rbView.batch.state === 'paused'),
+    `materialized=${rbView.batch.materialized}, state=${rbView.batch.state}`);
+  const blockedPubProg = await get<any>(P, `/batches/${crashPub.batchId}/progress`);
+  check('前序崩溃批次仍在恢复重试中（switching 单项未完成）',
+    blockedPubProg.items.some((i: any) => ['switching', 'pending', 'failed'].includes(i.state)),
+    `states=${blockedPubProg.items.map((i: any) => i.state).join(',')}`);
+  // 转发端恢复：崩溃单项走幂等回放接着完成；夹具在该批次结束的瞬间冻结后续调度
+  const forwarder4 = startService('forwarder', PORTS, ROOT);
+  await waitHealthy(forwarder4);
+  await waitFor('崩溃发布批次恢复完成', async () => {
+    const p = await get<any>(P, `/batches/${crashPub.batchId}/progress`);
+    return p.batch.state === 'done' || p.batch.state === 'failed';
+  }, 10000, 20);
+  const doneCrash = await get<any>(P, `/batches/${crashPub.batchId}/progress`);
+  check('崩溃批次重启后接着完成且不丢单项', doneCrash.batch.state === 'done' && doneCrash.counts.done === 2,
+    `state=${doneCrash.batch.state}, counts=${JSON.stringify(doneCrash.counts)}`);
+  const crashAItem = doneCrash.items.find((i: any) => i.channel === 'crashA');
+  check('崩溃单项只尝试一轮记账（completed 守卫生效）', crashAItem.completed === 1,
+    `attempts=${crashAItem.attempts}, completed=${crashAItem.completed}`);
+  // 夹具冻结下，即使跨过多个节拍回退仍排队未物化
+  await sleep(600);
+  const rbStillQueued = await get<any>(P, `/batches/${rbQueued.batchId}/progress`);
+  check('前序发布完成后回退仍排队未物化（严格同组 FIFO，冻结跨多个节拍稳定）',
+    rbStillQueued.batch.materialized === 0,
+    `materialized=${rbStillQueued.batch.materialized}, state=${rbStillQueued.batch.state}`);
+  const afterA = await fwdChannel('crashA');
+  const afterB = await fwdChannel('crashB');
+  check('恢复后转发端版本仍只推进一次（crashA=v2, crashB 发布后 v2）',
+    afterA.specVersion === 2 && afterA.batchSize === 5 && afterB.specVersion === 2 && afterB.batchSize === 4,
+    `A:v${afterA.specVersion}/s${afterA.batchSize}, B:v${afterB.specVersion}/s${afterB.batchSize}`);
+  // 发布端进度与转发端实际版本一致
+  const pubChs = await get<any[]>(P, '/channels');
+  const pubA = pubChs.find((c) => c.channel === 'crashA');
+  const pubB = pubChs.find((c) => c.channel === 'crashB');
+  check('发布端记录版本与转发端实际版本一致',
+    pubA?.cur_version === 2 && pubA?.batch_size === 5 && pubB?.cur_version === 2 && pubB?.batch_size === 4,
+    `A:v${pubA?.cur_version}/s${pubA?.batch_size}, B:v${pubB?.cur_version}/s${pubB?.batch_size}`);
+  // 回退点只记录一次：crashA/crashB 各恰有一个点，且记录的是各自发布前规格（A:3, B:2）
+  const ptsA = await pointsOf('crashA');
+  const ptsB = await pointsOf('crashB');
+  check('崩溃重试未重复记录回退点（每通道恰好 1 个，规格=发布前）',
+    ptsA.length === 1 && ptsA[0].batch_size === 3 && ptsB.length === 1 && ptsB[0].batch_size === 2,
+    `A=${ptsA.length}(size${ptsA[0]?.batch_size}), B=${ptsB.length}(size${ptsB[0]?.batch_size})`);
+
+  // 7.2 排队的回退下一节拍成为队首并物化：解除冻结，按前序发布实际切换的通道恢复切换前规格
+  await post(P, '/debug/fault', { reset: true });
+  const doneRbQueued = await waitBatchDone(rbQueued.batchId);
+  check('排队回退在发布完成后物化并完成', doneRbQueued.batch.state === 'done' && doneRbQueued.counts.done === 2,
+    `state=${doneRbQueued.batch.state}, counts=${JSON.stringify(doneRbQueued.counts)}`);
+  const rbA = await fwdChannel('crashA');
+  const rbB = await fwdChannel('crashB');
+  check('回退恢复各通道切换前在转发端实际生效的规格（A→3, B→2）',
+    rbA.batchSize === 3 && rbB.batchSize === 2,
+    `A size=${rbA.batchSize}(v${rbA.specVersion}), B size=${rbB.batchSize}(v${rbB.specVersion})`);
+  check('回退本身也只让版本推进一次（A: v2→v3, B: v2→v3）',
+    rbA.specVersion === 3 && rbB.specVersion === 3,
+    `A v=${rbA.specVersion}, B v=${rbB.specVersion}`);
+  const ptsAfterRb = await rollbackPoints();
+  check('回退点只消费一次（两通道回退点均清空）',
+    ptsAfterRb.filter((p) => p.channel === 'crashA' || p.channel === 'crashB').length === 0,
+    `remaining=${ptsAfterRb.filter((p) => p.channel === 'crashA' || p.channel === 'crashB').length}`);
+  // crashD 没有参与崩溃发布，回退应跳过它（无回退点）；用它验证回退后投递正常
+  const ptsD = await pointsOf('crashD');
+  check('无发布历史的通道不产生回退点、回退自动跳过', ptsD.length === 0, `open=${ptsD.length}`);
+  await send('crashD', 5, 'cd2'); // size=4：一整包(4) + 尾部(1)
+  await waitFor('回退后 crashD 整包收下', async () =>
+    (await recvStats()).channels.find((c) => c.channel === 'crashD')?.accepted === 8, 10000);
+  await post(F, '/channels/crashD/flush', {});
+  await waitFor('回退后 crashD flush 尾部收下', async () =>
+    (await recvStats()).channels.find((c) => c.channel === 'crashD')?.accepted === 9, 10000);
+  const cdRows = await acceptedOf('crashD', 20);
+  const cdNew = cdRows.filter((r) => r.payload.startsWith('cd2'));
+  check('回退后投递正常：crashD 新增 5 条按序不重不乱序（seq 5-9）',
+    cdRows.length === 9 && cdNew.length === 5 && cdNew.every((r, i) => r.seq === i + 5),
+    `total=${cdRows.length}, new=${cdNew.length}, seqs=${cdNew.map((r) => r.seq).join(',')}`);
+
+  // 7.3 回退提交时前序发布仍在进行（转发端离线）：回退必须等发布实际切换后再按事实恢复
+  const crashC = 'crashC';
+  await register(crashC, 'g5', 3);
+  await send(crashC, 3, 'cc');
+  await expectAccepted(crashC, 3, 'cc', 'g5 基线');
+  await stopService(forwarder4);
+  process.stdout.write('  [夹具] forwarder 已停止，发布将卡在重试\n');
+  const blockedPub = await post<{ batchId: number }>(P, '/groups/g5/publish', {
+    items: [{ channel: crashC, toSpec: 6 }], note: '转发端离线中发布',
+  });
+  const blockedRb = await post<{ batchId: number }>(P, '/groups/g5/rollback', { note: '离线期间排队的回退' });
+  await sleep(300);
+  const blockedRbView = await get<any>(P, `/batches/${blockedRb.batchId}/progress`);
+  check('前序发布未完成时回退保持排队且未物化', blockedRbView.batch.materialized === 0,
+    `materialized=${blockedRbView.batch.materialized}`);
+  const forwarder5 = startService('forwarder', PORTS, ROOT);
+  await waitHealthy(forwarder5);
+  process.stdout.write('  [夹具] forwarder 已恢复\n');
+  const doneBlockedPub = await waitBatchDone(blockedPub.batchId);
+  const doneBlockedRb = await waitBatchDone(blockedRb.batchId);
+  check('离线发布恢复后完成，随后排队回退自动完成',
+    doneBlockedPub.batch.state === 'done' && doneBlockedRb.batch.state === 'done'
+    && doneBlockedRb.counts.done === 1,
+    `pub=${doneBlockedPub.batch.state}, rb=${doneBlockedRb.batch.state}`);
+  const cFinal = await fwdChannel(crashC);
+  check('排队回退按前序发布实际切换的通道恢复切换前规格（6 → 3）',
+    cFinal.batchSize === 3, `size=${cFinal.batchSize}, v=${cFinal.specVersion}`);
+  // 版本推进计数：register v1 → 发布 v2 → 回退 v3，恰好各一次
+  check('整链版本只按逻辑操作推进（v3）', cFinal.specVersion === 3, `v=${cFinal.specVersion}`);
+  const ptsC = await pointsOf(crashC);
+  check('回退点记录一次再消费一次（crashC 无悬挂点）', ptsC.length === 0, `open=${ptsC.length}`);
+
+  // 7.4 同组后续批次能继续推进
+  const afterRbPub = await post<{ batchId: number }>(P, '/groups/g4/publish', {
+    items: [{ channel: 'crashA', toSpec: 7 }], note: '恢复后的后续批次',
+  });
+  const doneAfter = await waitBatchDone(afterRbPub.batchId);
+  check('同组后续批次在恢复后继续推进完成', doneAfter.batch.state === 'done' && doneAfter.counts.done === 1,
+    `state=${doneAfter.batch.state}`);
+  const aFinal = await fwdChannel('crashA');
+  check('后续批次版本在回退版本之上只再推进一次（v3→v4）',
+    aFinal.specVersion === 4 && aFinal.batchSize === 7, `v=${aFinal.specVersion}, size=${aFinal.batchSize}`);
+
+  // 7.5 一条本地命令（doctor）核对版本、批次进度与回退结果
+  const doctor = runDoctor(12);
+  check('doctor 一条命令核对版本/批次/回退全部一致（退出码 0）', doctor.ok,
+    doctor.ok ? 'exit=0' : `exit=${doctor.code}`);
+  check('doctor 报告覆盖版本对齐、批次进度、回退点三部分',
+    doctor.stdout.includes('版本对齐') && doctor.stdout.includes('批次进度') && doctor.stdout.includes('回退点'),
+    'sections present');
+  if (!doctor.ok) process.stdout.write(`${doctor.stdout}\n`);
+
   // ---------- 总验收 ----------
   section('最终一致性总检');
   const finalRecv = await recvStats();
@@ -305,7 +509,10 @@ async function main(): Promise<void> {
     ch: c.channel, pending: c.pendingRecords, inflight: c.inflightPackets,
   }))));
   check('接收端无缓冲缺口包', noBuffered);
-  const totalSent = { alpha: 21, beta: 11, gamma: 4, delta: 11, heavy: 1800, heavy2: 2400 };
+  const totalSent = {
+    alpha: 21, beta: 11, gamma: 4, delta: 11, heavy: 1800, heavy2: 2400,
+    crashA: 3, crashB: 2, crashC: 3, crashD: 9,
+  };
   let totalsOk = true;
   for (const [ch, n] of Object.entries(totalSent)) {
     const got = finalRecv.channels.find((c) => c.channel === ch)?.accepted ?? 0;
@@ -325,12 +532,12 @@ async function main(): Promise<void> {
   process.stdout.write(`日志目录: ${ROOT}\n`);
   if (pass !== checks.length) {
     process.stdout.write('\n失败项相关日志：\n');
-    for (const h of [receiver4, forwarder3, publisher2]) {
+    for (const h of [receiver4, forwarder5, publisher3]) {
       process.stdout.write(`--- ${h.name} (${h.logFile}) ---\n`);
       process.stdout.write(readFileSync(h.logFile, 'utf8').split('\n').slice(-15).join('\n') + '\n');
     }
   }
-  await Promise.allSettled([stopService(receiver4), stopService(forwarder3), stopService(publisher2)]);
+  await Promise.allSettled([stopService(receiver4), stopService(forwarder5), stopService(publisher3)]);
   process.exit(pass === checks.length ? 0 : 1);
 }
 

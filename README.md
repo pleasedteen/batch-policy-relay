@@ -43,6 +43,7 @@ npm run cli -- pause <group> [原因]          # 只拦未启动批次，记录�
 npm run cli -- resume <group>
 npm run cli -- progress [batchId]           # 查批次进度（不带 id 显示最近批次）
 npm run cli -- rollback <group>             # 组内各通道回到各自最近一次发布前规格
+npm run cli -- doctor [--wait 秒]           # 一条命令核对版本/批次进度/回退结果（不一致退出码非 0）
 
 npm run cli -- stats                        # 三端状态总览
 npm run cli -- receiver-dump [channel]      # 接收端实际收下的记录
@@ -56,8 +57,8 @@ npm run cli -- receiver-dump [channel]      # 接收端实际收下的记录
 npm run verify
 ```
 
-一条命令在**独立临时目录与端口**上拉起三端，约 10 秒（预算 80 秒，依赖安装时间另计）跑完
-6 个阶段、41 项断言并输出可读结果，结束自动回收进程。数据与三端日志保留在输出的临时目录里。
+一条命令在**独立临时目录与端口**上拉起三端，约 16 秒（预算 80 秒，依赖安装时间另计）跑完
+7 个阶段、70 项断言并输出可读结果，结束自动回收进程。数据与三端日志保留在输出的临时目录里。
 
 | 阶段 | 夹具 / 场景 | 验证的保证 |
 | --- | --- | --- |
@@ -67,6 +68,7 @@ npm run verify
 | 4 三端独立重启 | 依次重启 forwarder / publisher / receiver | 恢复后继续投递、继续发布；在途重试收敛；历史不丢 |
 | 5 回退 | 对已多次切换的组执行回退 | 各通道回到各自最近一次发布前规格，回退后投递正常 |
 | 6 有界性 | 600 条已收历史 + 1200/2400 条积压、带积压重启 | 续传位置检查走覆盖索引、常数级耗时，不随历史/积压线性增长 |
+| 7 崩溃窗口幂等 | 规格在转发端生效后、发布端记账前硬退出（exit 42），重启后立即提交回退 | 重试接着完成原操作；规格版本只推进一次；回退点只记录/消费一次；同组回退严格排队、按前序发布实际切换恢复切换前规格；恢复后版本一致、后续批次可推进；`doctor` 一条命令核对 |
 
 输出末尾是逐条 `✅/❌` 报告，例如：
 
@@ -115,17 +117,27 @@ npm run verify
 
 - 暂停标记只存在于发布端。调度器对**暂停组**只拦住尚未启动的批次；已在切换中的单项继续完成。
   转发服务对暂停无感知，记录接收与投递完全不受影响。
-- 发布是**批次**：同组批次排队，逐项驱动；单项失败自动回到 pending 重试，崩溃在 `switching`
-  中途的单项重启后回到 pending 重新驱动。
-- 每次成功发布都留一个**回退点**（记录该通道发布前的 `batchSize`）；回退即生成回退批次，
-  把各通道切回各自最近一次发布前规格，成功后消费该回退点。
+- 发布是**批次**：同组批次严格按 id 排队（同组 FIFO），逐项驱动；单项失败自动回到 pending 重试，
+  崩溃在 `switching` 中途的单项重启后回到 pending 重新驱动。
+- 每个单项带一个稳定 **幂等键 `opKey`**（`pub:b<批次>:<通道>` / `rb:b<批次>:<通道>`）。
+  转发端在 `spec_ops` 表按 `opKey` 去重：同一操作的崩溃重试直接回放首次结果，
+  **规格版本只推进一次、在途旧包只作废一次**；同 key 携带不同参数会被显式拒绝。
+- 发布端单项记账（回退点 + 通道版本/规格 + 完成标记）是一个带 `completed` 守卫的单事务。
+  “转发端已生效、发布端还没记完就重启”时，重试只补齐记账：**回退点只记录一次（发布）、
+  只消费一次（回退），本地版本与转发端实际版本对齐一次**，恢复后发布端进度与转发端实际版本一致。
+- **回退批次延迟物化**：提交回退时只登记批次并排到同组队尾，此刻不展开单项；
+  等它成为同组最早的活动批次（前序发布已实际切换完成）时，才按当时的回退点与通道实际规格物化。
+  因此重启后立即提交的回退也严格按同组顺序排队，并据前序发布**实际**切换的通道，
+  恢复各通道切换前在转发端实际生效的规格；没有回退点或当前已是发布前规格的通道自动跳过。
+- 每次成功发布都留一个**回退点**（记录该通道发布前的 `batchSize`）；回退成功后消费该回退点。
 
 ### 3.5 重启恢复
 
-三端状态全部在 SQLite（WAL），进程无内存态：
+三端状态全部在 SQLite（WAL），进程无内存态（故障夹具的内存开关重启即自动解除）：
 
-- 转发端重启：未 ACK 的记录与在途/作废包都在盘上，后台循环从数据库恢复续传位置；
+- 转发端重启：未 ACK 的记录与在途/作废包、`spec_ops` 幂等记录都在盘上，后台循环从数据库恢复续传位置；
 - 发布端重启：恢复 `switching` 半成品，批次继续驱动，并对转发端做初始规格对账；
+  老版本数据库自动迁移补齐 `op_key` / `completed` / `materialized` 列与唯一索引；
 - 接收端重启：水位、已收记录、缓冲包全部持久化，重复投递幂等。
 
 ### 3.6 有界性（不随历史/积压线性增长）
@@ -148,7 +160,7 @@ npm run verify
 
 - `POST /channels/register` `{channel, batchSize}` 幂等登记通道初始规格
 - `POST /channels/:channel/records` `{payload}` / `.../records/bulk` `{payloads[]}` 记录先落盘
-- `POST /channels/:channel/spec` `{batchSize}` 切换规格并作废旧在途包
+- `POST /channels/:channel/spec` `{batchSize, opKey?}` 切换规格并作废旧在途包；带 `opKey` 时按操作幂等（重试回放、版本只推进一次），返回额外的 `replayed`
 - `POST /channels/:channel/flush` 手动发出尾部
 - `GET /stats`、`GET /channels`、`GET /channels/:channel/pending`
 - `GET /debug/plans`、`GET /debug/bench/:channel`、`POST /debug/blackhole`
@@ -162,7 +174,25 @@ npm run verify
 
 - `POST /channels`、`GET /channels`、`GET /groups`
 - `POST /groups/:group/publish|rollback|pause|resume`
-- `GET /batches`、`GET /batches/:id/progress`、`GET /health`
+- `GET /batches`、`GET /batches/:id/progress`、`GET /rollback-points`、`GET /health`
+- 故障夹具（验证/演练，纯内存态、重启自动解除）：
+  `POST /debug/fault {"crashAfterSpecChannel":"ch"}` 在该通道规格生效后硬退出（exit 42）；
+  `{"holdAfterBatchId":N}` 在批次 N 结束后冻结调度；`{}`/`{"reset":true}` 解除；`GET /debug/fault` 查询
+
+### 4.1 一条命令核对（doctor）
+
+```bash
+npm run cli -- doctor            # 立即核对一轮；全部一致退出 0，否则退出 2
+npm run cli -- doctor --wait 30  # 未收敛时轮询等待最多 30 秒
+```
+
+并行拉取发布端、转发端事实，输出并裁决三类一致性：
+
+1. **版本对齐**：每个通道发布端 `cur_version/batch_size` 必须等于转发端实际 `specVersion/batchSize`；
+2. **批次进度**：最近批次的状态与单项完成数，无 `failed` 批次、完成数不超总数；
+3. **回退结果**：未消费回退点只指向“发布前规格”，当前规格等于回退点规格时该点理应已消费（无悬挂点）。
+
+任一端不可用或任一项不一致，退出码非 0，便于脚本/值班快速判定。
 
 ---
 
@@ -173,10 +203,10 @@ src/
   common/      配置、HTTP 路由与客户端、共享类型
   receiver/    接收端：整包裁决、水位、乱序缓冲
   forwarder/   转发服务：落盘、组包、投递重试、规格切换重组
-  publisher/   发布端：组/批次状态机、暂停继续、回退点
-  cli/         值班操作 CLI
+  publisher/   发布端：组/批次状态机、暂停继续、回退点、幂等恢复与故障夹具
+  cli/         值班操作 CLI（含 doctor 核对命令）
 scripts/
   dev-up.ts / dev-down.ts   本地一键启停
-  verify.ts                 一键验证（6 阶段 41 项断言）
+  verify.ts                 一键验证（7 阶段 70 项断言）
   harness.ts                验证用进程管理与等待工具
 ```

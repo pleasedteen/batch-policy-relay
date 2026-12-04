@@ -2,6 +2,7 @@ import { Router, HttpError, httpCall } from '../common/http.ts';
 import { config, log } from '../common/config.ts';
 import { PublisherStore } from './store.ts';
 import { Scheduler } from './scheduler.ts';
+import { faultState } from './fault.ts';
 
 const store = new PublisherStore();
 const scheduler = new Scheduler(store);
@@ -67,6 +68,30 @@ router.add('GET', '/batches/:id/progress', (params) => {
 });
 
 router.add('GET', '/batches', () => store.db.prepare('SELECT * FROM batches ORDER BY id DESC LIMIT 20').all());
+
+/** 回退点只读视图（doctor 核对“回退结果”用） */
+router.add('GET', '/rollback-points', () => ({ points: store.rollbackPoints() }));
+
+/**
+ * 故障夹具（验证/演练）：
+ *   POST /debug/fault {"crashAfterSpecChannel":"chA"}  下次该通道规格在转发端生效后立即硬退出
+ *   POST /debug/fault {"holdAfterBatchId":7}           批次 #7 结束后冻结调度，后续批次不启动
+ *   POST /debug/fault {} 或 {"reset":true}              解除
+ *   GET  /debug/fault                                   查询当前夹具状态（重启自动解除）
+ */
+router.add('POST', '/debug/fault', (_p, body: {
+  crashAfterSpecChannel?: string | null;
+  holdAfterBatchId?: number | null;
+  reset?: boolean;
+}) => {
+  if (body?.reset) return faultState.reset();
+  const patch: Partial<{ crashAfterSpecChannel: string | null; holdAfterBatchId: number | null }> = {};
+  // 只透传显式给出的字段，避免一个夹具的 null 默认值清掉另一个夹具
+  if (body?.crashAfterSpecChannel !== undefined) patch.crashAfterSpecChannel = body.crashAfterSpecChannel;
+  if (body?.holdAfterBatchId !== undefined) patch.holdAfterBatchId = body.holdAfterBatchId;
+  return faultState.arm(patch);
+});
+router.add('GET', '/debug/fault', () => faultState.get());
 
 router.add('GET', '/health', () => ({ uptime: process.uptime() }));
 

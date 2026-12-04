@@ -41,8 +41,7 @@ export function startService(
     PUBLISHER_TICK_MS: String(tickMs),
     MAX_INFLIGHT: '8',
     NODE_NO_WARNINGS: '1',
-  };
-  const out = openSync(logFile, 'a');
+  };  const out = openSync(logFile, 'a');
   const proc = spawn(process.execPath, ['--import', 'tsx', entry], {
     env,
     stdio: ['ignore', out, out],

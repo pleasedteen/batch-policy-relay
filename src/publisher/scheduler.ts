@@ -1,11 +1,13 @@
 import { config, log } from '../common/config.ts';
 import { httpCall } from '../common/http.ts';
+import { faultState } from './fault.ts';
 import type { BatchItemRow, PublisherStore } from './store.ts';
 
 interface SpecResp {
   channel: string;
   specVersion: number;
   superseded: number;
+  replayed: boolean;
 }
 
 /**
@@ -16,6 +18,7 @@ interface SpecResp {
 export class Scheduler {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
+  private holdLogged = false;
 
   constructor(private store: PublisherStore) {}
 
@@ -52,16 +55,47 @@ export class Scheduler {
     this.timer = null;
   }
 
+  /** 故障夹具：目标批次已结束则冻结整个调度（每个节拍入口与批循环入口都检查） */
+  private isHeld(): boolean {
+    const hold = faultState.get().holdAfterBatchId;
+    if (hold === null) return false;
+    const held = this.store.getBatch(hold) as { state: string } | undefined;
+    const active = !!held && ['pending', 'running', 'paused'].includes(held.state);
+    if (!active && held && !this.holdLogged) {
+      log('publisher', `scheduler held by fault fixture after batch #${hold}（reset 前后续批次不启动）`);
+      this.holdLogged = true;
+    }
+    return !!held && !active;
+  }
+
   async tick(): Promise<void> {
+    // 必须在 running 重入守卫之前判断，保证每个节拍入口都被拦住，不会被长 tick 的重入绕过
+    if (this.isHeld()) return;
     if (this.running) return;
     this.running = true;
     try {
-      const batches = this.store.activeBatches() as { id: number; group_name: string; state: string }[];
+      const batches = this.store.activeBatches() as
+        { id: number; group_name: string; state: string; materialized: number }[];
       if (batches.length === 0) {
         // 空闲节拍继续对账，等转发服务恢复后补齐初始规格
         await this.reconcileChannels();
         return;
-      }      for (const b of batches) {        const paused = this.store.isPaused(b.group_name);
+      }
+      for (const b of batches) {
+        // 夹具冻结点：前一批次在本 tick 内刚结束时，立刻停住，后续批次（如排队回退）不物化
+        if (this.isHeld()) return;
+        // 同组严格 FIFO：前序批次未结束，本批次（含重启后立即提交的回退）只排队，
+        // 回退批次连单项都不物化，等前序发布实际切换完成后再按实际通道状态展开
+        const earlier = this.store.hasEarlierActiveBatch(b.group_name, b.id);
+        if (earlier) continue;
+
+        // 队首回退批次：此刻才物化（前序发布已实际切换，回退点与通道规格都是最新事实）
+        if (b.materialized === 0) {
+          const r = this.store.materializeRollback(b.id);
+          log('publisher', `rollback batch #${b.id} materialized at group head: ${r.items} items, skipped=${r.skipped.join(',') || '-'}`);
+        }
+
+        const paused = this.store.isPaused(b.group_name);
         const items = this.store.itemsOf(b.id);
         const pending = items.filter((i) => i.state === 'pending');
         const switching = items.filter((i) => i.state === 'switching');
@@ -105,16 +139,20 @@ export class Scheduler {
         'POST',
         config.forwarderPort,
         `/channels/${encodeURIComponent(item.channel)}/spec`,
-        { batchSize: item.to_spec },
+        // 稳定幂等键：转发端对同一单项的崩溃重试只回放首次结果，规格版本只推进一次
+        { batchSize: item.to_spec, opKey: item.op_key ?? `item:${item.id}` },
         5000,
       );
-      // 崩溃恢复保护：转发端版本已与本地记录一致，说明上次切换实际已生效，不重复留回退点
-      this.store.onSwitchSucceeded(item, resp.specVersion);
-      this.store.markItem(item.id, 'done', null);
+      // 故障夹具：转发端已生效、本地尚未记账的精确崩溃窗口（命中即硬退出）
+      faultState.afterSpecAcked(item.channel);
+      // 单事务幂等记账：转发端已生效而本端崩溃过的场景下，回退点只记录/消费一次，
+      // 本地版本与转发端实际版本对齐一次
+      const r = this.store.completeItem(item, resp.specVersion);
+      this.store.markItemDone(item.id);
       log(
         'publisher',
         `batch #${batchId} item ${item.channel} -> batchSize=${item.to_spec} ` +
-          `(forwarder v${resp.specVersion}, superseded ${resp.superseded})`,
+          `(forwarder v${resp.specVersion}${resp.replayed ? ' replay' : ''}, superseded ${resp.superseded}${r.alreadyCompleted ? ', bookkeeping replay' : ''})`,
       );
     } catch (e) {
       const err = (e as Error).message;

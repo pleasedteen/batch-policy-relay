@@ -52,6 +52,15 @@ CREATE INDEX IF NOT EXISTS idx_packets_channel_state
 CREATE INDEX IF NOT EXISTS idx_packets_due
   ON packets(state, next_send_at);
 CREATE INDEX IF NOT EXISTS idx_packet_recs_record ON packet_recs(record_id);
+-- 规格切换幂等去重：发布端崩溃重试同一个 op_key 时，直接返回首次结果，
+-- 规格版本只推进一次、在途旧包只作废一次
+CREATE TABLE IF NOT EXISTS spec_ops (
+  op_key       TEXT PRIMARY KEY,
+  channel      TEXT NOT NULL,
+  batch_size   INTEGER NOT NULL,
+  spec_version INTEGER NOT NULL,   -- 该操作首次执行后通道所处的规格版本
+  created_at   INTEGER NOT NULL
+);
 `;
 
 export interface ChannelRow {
@@ -198,11 +207,27 @@ export class ForwarderStore {
    * 切换通道规格：更新规格，并把该通道所有在途旧包置为 superseded。
    * 下一个 tick 起，这些旧包占用的记录会按新规格重新组包；已 acked 的包保持原样。
    * 返回被作废的在途包数。
+   *
+   * 幂等：携带相同 opKey 的重试（发布端在转发端已生效、本地未记完时崩溃恢复）直接返回
+   * 首次执行的结果，规格版本只推进一次、旧包只作废一次。
    */
-  applySpec(channel: string, batchSize: number): { specVersion: number; superseded: number } {
+  applySpec(channel: string, batchSize: number, opKey?: string): { specVersion: number; superseded: number; replayed: boolean } {
     const now = Date.now();
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (opKey) {
+        const seen = this.db
+          .prepare('SELECT * FROM spec_ops WHERE op_key=?')
+          .get(opKey) as { channel: string; batch_size: number; spec_version: number } | undefined;
+        if (seen) {
+          // 同一操作的重试：转发端绝不二次推进版本。附带校验目标通道/规格未被篡改
+          if (seen.channel !== channel || seen.batch_size !== batchSize) {
+            throw new Error(`idempotency key ${opKey} reused for a different spec switch`);
+          }
+          this.db.exec('COMMIT');
+          return { specVersion: seen.spec_version, superseded: 0, replayed: true };
+        }
+      }
       const ch = this.pGetChannel.get(channel) as unknown as ChannelRow | undefined;
       if (!ch) this.pInsertChannel.run(channel, 1, batchSize, now);
       const cur = this.pGetChannel.get(channel) as unknown as ChannelRow;
@@ -211,8 +236,13 @@ export class ForwarderStore {
         .prepare('UPDATE channels SET spec_version=?, batch_size=?, updated_at=? WHERE channel=?')
         .run(nextVersion, batchSize, now, channel);
       const info = this.pSupersede.run(now, channel);
+      if (opKey) {
+        this.db
+          .prepare('INSERT INTO spec_ops(op_key, channel, batch_size, spec_version, created_at) VALUES(?,?,?,?,?)')
+          .run(opKey, channel, batchSize, nextVersion, now);
+      }
       this.db.exec('COMMIT');
-      return { specVersion: nextVersion, superseded: Number(info.changes ?? 0) };
+      return { specVersion: nextVersion, superseded: Number(info.changes ?? 0), replayed: false };
     } catch (e) {
       this.db.exec('ROLLBACK');
       throw e;
