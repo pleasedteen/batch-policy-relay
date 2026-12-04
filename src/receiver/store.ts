@@ -1,6 +1,14 @@
 import { DatabaseSync } from 'node:sqlite';
 import { openDb } from '../common/config.ts';
 
+/**
+ * 同一台机器上可并排拉起多个本地接收实例做扩容/迁移验证：
+ * RECEIVER_INSTANCE_NAME 决定独立的数据子目录与 sqlite 文件名（默认 receiver，与既有部署兼容）。
+ */
+export function receiverInstanceName(): string {
+  return process.env.RECEIVER_INSTANCE_NAME?.trim() || 'receiver';
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS accepted (
   channel    TEXT NOT NULL,
@@ -31,8 +39,74 @@ CREATE TABLE IF NOT EXISTS channel_state (
   channel   TEXT PRIMARY KEY,
   watermark INTEGER NOT NULL            -- 已连续收下的最大 seq
 );
+-- 通道级迁移权属：每个接收实例对某通道只保留最新一条权属记录。
+-- state=fenced-out 表示本实例已把该通道在线迁出，此后迟到的旧请求一律不得入账；
+-- state=seeded-target 表示本实例是迁移目标，已按源端实收边界播种水位。
+CREATE TABLE IF NOT EXISTS channel_ownership (
+  channel      TEXT PRIMARY KEY,
+  state        TEXT NOT NULL,           -- fenced-out | seeded-target
+  migration_id TEXT,
+  epoch        INTEGER NOT NULL DEFAULT 0,
+  cut_seq      INTEGER NOT NULL DEFAULT 0,
+  peer_id      TEXT,
+  peer_port    INTEGER,
+  updated_at   INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_packets_pending ON packets(channel, firstSeq) WHERE state='buffered';
 `;
+
+/** 通道已从本接收实例迁出：/packets 必须以 409 CHANNEL_MIGRATED 拒绝迟到旧请求 */
+export class MigrationFencedError extends Error {
+  readonly code = 'CHANNEL_MIGRATED';
+  constructor(
+    readonly channel: string,
+    readonly migrationId: string,
+    readonly cutSeq: number,
+    readonly targetPort: number | null,
+  ) {
+    super(
+      `channel ${channel} migrated away from this receiver (migration=${migrationId || '?'}, ` +
+        `sourceLastAcceptedSeq=${cutSeq}${targetPort ? `, targetPort=${targetPort}` : ''}); ` +
+        'late/old packet requests are fenced and must not be booked here',
+    );
+    this.name = 'MigrationFencedError';
+  }
+}
+
+export interface FenceReport {
+  migrationId: string;
+  epoch: number;
+  channel: string;
+  /** 源端最后“连续实收”的 seq（水位）；新端从 cutSeq+1 开始 */
+  cutSeq: number;
+  watermark: number;
+  acceptedCount: number;
+  acceptedRange: { first: number | null; last: number | null };
+  /** 已整包落盘但因前序缺口仍缓冲的包（原端保留的已收整包留痕） */
+  buffered: { packetKey: string; firstSeq: number; lastSeq: number }[];
+  reused: boolean;
+}
+
+export interface SeedReport {
+  migrationId: string;
+  epoch: number;
+  channel: string;
+  cutSeq: number;
+  watermark: number;
+  previousWatermark: number;
+  reused: boolean;
+}
+
+interface OwnershipRow {
+  channel: string;
+  state: string;
+  migration_id: string | null;
+  epoch: number;
+  cut_seq: number;
+  peer_id: string | null;
+  peer_port: number | null;
+  updated_at: number;
+}
 
 export interface InboundPacket {
   packetKey: string;
@@ -44,8 +118,25 @@ export interface InboundPacket {
   records: { seq: number; payload: string }[];
 }
 
+export interface FenceInput {
+  migrationId: string;
+  epoch: number;
+  channel: string;
+  targetId?: string;
+  targetPort?: number;
+}
+
+export interface SeedInput {
+  migrationId: string;
+  epoch: number;
+  channel: string;
+  cutSeq: number;
+  sourceId?: string;
+  sourcePort?: number;
+}
+
 export class ReceiverStore {
-  db: DatabaseSync = openDb('receiver', SCHEMA);
+  db: DatabaseSync = openDb(receiverInstanceName(), SCHEMA);
   private pSelectPacket = this.db.prepare('SELECT packetKey FROM packets WHERE packetKey=?');
   private pInsertPacket = this.db.prepare(
     'INSERT OR IGNORE INTO packets VALUES (?,?,?,?,?,?,?,?)',
@@ -69,9 +160,126 @@ export class ReceiverStore {
     'SELECT seq, payload FROM buffered_records WHERE packetKey=? ORDER BY seq',
   );
   private pDelBuffered = this.db.prepare('DELETE FROM buffered_records WHERE packetKey=?');
+  private pGetOwnership = this.db.prepare('SELECT * FROM channel_ownership WHERE channel=?');
+  private pListOwnership = this.db.prepare('SELECT * FROM channel_ownership ORDER BY channel');
+  private pUpsertOwnership = this.db.prepare(
+    `INSERT INTO channel_ownership(channel, state, migration_id, epoch, cut_seq, peer_id, peer_port, updated_at)
+     VALUES(?,?,?,?,?,?,?,?)
+     ON CONFLICT(channel) DO UPDATE SET state=excluded.state, migration_id=excluded.migration_id,
+       epoch=excluded.epoch, cut_seq=excluded.cut_seq, peer_id=excluded.peer_id,
+       peer_port=excluded.peer_port, updated_at=excluded.updated_at`,
+  );
+  private pAcceptedRange = this.db.prepare(
+    'SELECT COUNT(*) c, MIN(seq) firstSeq, MAX(seq) lastSeq FROM accepted WHERE channel=?',
+  );
+  private pBufferedList = this.db.prepare(
+    "SELECT packetKey, firstSeq, lastSeq FROM packets WHERE channel=? AND state='buffered' ORDER BY firstSeq",
+  );
 
   constructor() {
     // db 已在字段声明处初始化
+  }
+
+  /** 通道当前权属；无记录即本实例本地承接（默认路由） */
+  ownership(channel: string): OwnershipRow | undefined {
+    return this.pGetOwnership.get(channel) as unknown as OwnershipRow | undefined;
+  }
+
+  listOwnerships(): OwnershipRow[] {
+    return this.pListOwnership.all() as unknown as OwnershipRow[];
+  }
+
+  /**
+   * 源端交接栅栏（原子、幂等、可随进程重启恢复）：
+   * 在一个事务里把通道置为 fenced-out 并拍下当前连续实收水位 cutSeq。
+   * 此后任何 /packets 请求都会在入账前被拒绝；同一 migrationId 重复调用返回同一边界。
+   * 边界只取接收端自己的连续水位，不依赖转发端 ACK 水位——确认被扣住也能交接。
+   */
+  fenceSource(input: FenceInput): FenceReport {
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.ownership(input.channel);
+      if (existing && existing.migration_id === input.migrationId && existing.state === 'fenced-out') {
+        this.db.exec('COMMIT');
+        return this.buildFenceReport(input, existing.cut_seq, true);
+      }
+      const cutSeq = this.watermark(input.channel);
+      this.pUpsertOwnership.run(
+        input.channel, 'fenced-out', input.migrationId, input.epoch, cutSeq,
+        input.targetId ?? null, input.targetPort ?? null, now,
+      );
+      this.db.exec('COMMIT');
+      return this.buildFenceReport(input, cutSeq, false);
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  /**
+   * 目标端播种：把通道水位初始化为源端最后实收边界 cutSeq（单调不减，重启/重复调用安全）。
+   * 之后到达的、与已收区间重叠的旧包按既有重叠合并规则只补缺失尾段，绝不重复入账。
+   */
+  seedTarget(input: SeedInput): SeedReport {
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const previousWatermark = this.watermark(input.channel);
+      const watermark = Math.max(previousWatermark, input.cutSeq);
+      if (watermark > previousWatermark) this.pUpsertState.run(input.channel, watermark);
+      const existing = this.ownership(input.channel);
+      const reused = existing?.migration_id === input.migrationId && existing.state === 'seeded-target';
+      this.pUpsertOwnership.run(
+        input.channel, 'seeded-target', input.migrationId, input.epoch, watermark,
+        input.sourceId ?? null, input.sourcePort ?? null, now,
+      );
+      this.db.exec('COMMIT');
+      return {
+        migrationId: input.migrationId, epoch: input.epoch, channel: input.channel,
+        cutSeq: input.cutSeq, watermark, previousWatermark, reused,
+      };
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  /** 查询某通道在本实例的权威实收边界（迁移编排用，不改变任何状态） */
+  boundary(channel: string): {
+    channel: string;
+    watermark: number;
+    acceptedCount: number;
+    acceptedRange: { first: number | null; last: number | null };
+    buffered: { packetKey: string; firstSeq: number; lastSeq: number }[];
+    ownership: OwnershipRow | undefined;
+  } {
+    const range = this.pAcceptedRange.get(channel) as { c: number; firstSeq: number | null; lastSeq: number | null };
+    const buffered = this.pBufferedList.all(channel) as { packetKey: string; firstSeq: number; lastSeq: number }[];
+    return {
+      channel,
+      watermark: this.watermark(channel),
+      acceptedCount: range.c,
+      acceptedRange: { first: range.firstSeq, last: range.lastSeq },
+      buffered,
+      ownership: this.ownership(channel),
+    };
+  }
+
+  private buildFenceReport(input: FenceInput, cutSeq: number, reused: boolean): FenceReport {
+    const range = this.pAcceptedRange.get(input.channel) as { c: number; firstSeq: number | null; lastSeq: number | null };
+    const buffered = this.pBufferedList.all(input.channel) as { packetKey: string; firstSeq: number; lastSeq: number }[];
+    return {
+      migrationId: input.migrationId,
+      epoch: input.epoch,
+      channel: input.channel,
+      cutSeq,
+      watermark: this.watermark(input.channel),
+      acceptedCount: range.c,
+      acceptedRange: { first: range.firstSeq, last: range.lastSeq },
+      buffered,
+      reused,
+    };
   }
 
   /**
@@ -101,6 +309,12 @@ export class ReceiverStore {
   }
 
   private doIngest(p: InboundPacket, now: number) {
+    // 迁移栅栏优先于一切入账逻辑：本实例已把该通道交出后，迟到的旧请求（含旧包重试、
+    // 切换前在途请求的延迟到达）一律拒绝，绝不写入 accepted/packets/buffered。
+    const own = this.ownership(p.channel);
+    if (own && own.state === 'fenced-out') {
+      throw new MigrationFencedError(p.channel, own.migration_id ?? '', own.cut_seq, own.peer_port);
+    }
     const seen = this.pSelectPacket.get(p.packetKey);
     const wm = this.watermark(p.channel);
 
@@ -201,14 +415,27 @@ export class ReceiverStore {
          FROM channel_state cs ORDER BY cs.channel`,
       )
       .all() as { channel: string; watermark: number; accepted: number; bp: number }[];
+    const ownership = new Map(this.listOwnerships().map((o) => [o.channel, o]));
     const totalAccepted = (this.db.prepare('SELECT COUNT(*) c FROM accepted').get() as { c: number }).c;
     return {
-      channels: channels.map((c) => ({
-        channel: c.channel,
-        watermark: c.watermark,
-        accepted: c.accepted,
-        bufferedPackets: c.bp,
-      })),
+      instance: receiverInstanceName(),
+      channels: channels.map((c) => {
+        const o = ownership.get(c.channel);
+        return {
+          channel: c.channel,
+          watermark: c.watermark,
+          accepted: c.accepted,
+          bufferedPackets: c.bp,
+          ownership: o ? {
+            state: o.state,
+            migrationId: o.migration_id,
+            epoch: o.epoch,
+            cutSeq: o.cut_seq,
+            peerId: o.peer_id,
+            peerPort: o.peer_port,
+          } : { state: 'local' },
+        };
+      }),
       totalAccepted,
     };
   }

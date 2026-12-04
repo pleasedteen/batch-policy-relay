@@ -12,7 +12,9 @@
     "start:publisher": "tsx src/publisher/server.ts",
     "cli": "tsx src/cli/index.ts",
     "typecheck": "tsc --noEmit",
-    "verify": "tsx scripts/verify.ts"
+    "verify": "tsx scripts/verify.ts",
+    "verify:migration": "tsx scripts/verify-migration.ts",
+    "verify-migration": "tsx scripts/verify-migration.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

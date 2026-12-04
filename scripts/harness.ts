@@ -21,37 +21,64 @@ export interface Ports {
 /** 以独立数据目录与端口拉起一个服务进程（tsx 直跑 TS） */
 const liveHandles: ServiceHandle[] = [];
 
-export function startService(
-  name: 'receiver' | 'forwarder' | 'publisher',
-  ports: Ports,
-  rootDataDir: string,
-  tickMs = 80,
-): ServiceHandle {
-  const dataDir = join(rootDataDir, name);
-  const logFile = join(rootDataDir, `${name}.log`);
+export interface InstanceSpec {
+  /** 句柄/日志标签，如 'receiver-b' */
+  name: string;
+  /** 入口 src/<service>/server.ts；默认与 name 相同 */
+  service?: 'receiver' | 'forwarder' | 'publisher';
+  port: number;
+  rootDataDir: string;
+  /** DATA_DIR 下的数据库子目录/库名（接收端多实例用，默认 service 名） */
+  dataName?: string;
+  tickMs?: number;
+  /** 追加/覆盖的环境变量（如 RECEIVER_INSTANCE_NAME） */
+  extraEnv?: Record<string, string>;
+  /** 同组其他服务的端口（用于进程内出站调用，如 forwarder 的默认 receiver） */
+  envPorts?: Ports;
+}
+
+/** 通用实例启动：支持同一服务的多个本地实例（独立端口、独立 SQLite 目录） */
+export function startInstance(spec: InstanceSpec): ServiceHandle {
+  const service = spec.service ?? (spec.name as 'receiver' | 'forwarder' | 'publisher');
+  const dataName = spec.dataName ?? service;
+  const dataDir = join(spec.rootDataDir, dataName);
+  const logFile = join(spec.rootDataDir, `${spec.name}.log`);
   mkdirSync(dataDir, { recursive: true });
-  const entry = join(process.cwd(), 'src', name, 'server.ts');
-  const env = {
+  const entry = join(process.cwd(), 'src', service, 'server.ts');
+  const ep = spec.envPorts;
+  // 本实例监听端口用 spec.port；其他服务端口取同组 envPorts（forwarder 据此找默认 receiver）
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
-    DATA_DIR: rootDataDir,
-    RECEIVER_PORT: String(ports.receiver),
-    FORWARDER_PORT: String(ports.forwarder),
-    PUBLISHER_PORT: String(ports.publisher),
-    FORWARDER_TICK_MS: String(tickMs),
-    PUBLISHER_TICK_MS: String(tickMs),
+    DATA_DIR: spec.rootDataDir,
+    RECEIVER_PORT: String(service === 'receiver' ? spec.port : ep?.receiver ?? process.env.RECEIVER_PORT ?? '7101'),
+    FORWARDER_PORT: String(service === 'forwarder' ? spec.port : ep?.forwarder ?? process.env.FORWARDER_PORT ?? '7102'),
+    PUBLISHER_PORT: String(service === 'publisher' ? spec.port : ep?.publisher ?? process.env.PUBLISHER_PORT ?? '7103'),
+    FORWARDER_TICK_MS: String(spec.tickMs ?? 80),
+    PUBLISHER_TICK_MS: String(spec.tickMs ?? 80),
     MAX_INFLIGHT: '8',
     NODE_NO_WARNINGS: '1',
+    ...(spec.extraEnv ?? {}),
   };
+  // 接收端多实例：让其 SQLite 落在独立子目录
+  if (service === 'receiver') env.RECEIVER_INSTANCE_NAME = spec.dataName ?? spec.name;
   const out = openSync(logFile, 'a');
   const proc = spawn(process.execPath, ['--import', 'tsx', entry], {
     env,
     stdio: ['ignore', out, out],
     detached: false,
   });
-  const port = ports[name];
-  const handle: ServiceHandle = { name, port, proc, dataDir, logFile, logs: logFile };
+  const handle: ServiceHandle = { name: spec.name, port: spec.port, proc, dataDir, logFile, logs: logFile };
   liveHandles.push(handle);
   return handle;
+}
+
+export function startService(
+  name: 'receiver' | 'forwarder' | 'publisher',
+  ports: Ports,
+  rootDataDir: string,
+  tickMs = 80,
+): ServiceHandle {
+  return startInstance({ name, service: name, port: ports[name], rootDataDir, dataName: name, tickMs, envPorts: ports });
 }
 
 /** 异常退出时兜底回收所有服务，避免孤儿进程占端口 */

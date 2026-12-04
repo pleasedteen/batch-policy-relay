@@ -2,10 +2,12 @@ import { Router } from '../common/http.ts';
 import { config, log } from '../common/config.ts';
 import { ForwarderStore } from './store.ts';
 import { SenderLoop } from './sender.ts';
+import { MigrationManager } from './migration.ts';
 
 const DEFAULT_BATCH_SIZE = 3;
 const store = new ForwarderStore();
 const loop = new SenderLoop(store);
+const migrations = new MigrationManager(store);
 const router = new Router();
 
 /** 幂等注册：通道已存在则保持当前规格不动（绝不覆盖运行中的规格） */
@@ -66,6 +68,92 @@ router.add('POST', '/channels/:channel/flush', (params) => {
 router.add('GET', '/channels', () => store.listChannels());
 router.add('GET', '/stats', () => store.stats());
 router.add('GET', '/health', () => ({ uptime: process.uptime() }));
+
+// ---- 接收端扩容与通道在线迁移 ----
+
+/** 路由总览：默认接收端、已登记实例、各通道生效路由、迁移单 */
+router.add('GET', '/routes', () => ({
+  defaultReceiver: { id: 'default', port: config.receiverPort },
+  receivers: store.listReceivers(),
+  routes: store.listEffectiveRoutes(),
+  routeRows: store.listRouteRows(),
+  migrations: store.listMigrations(),
+}));
+
+/** 登记一个本地接收实例（迁移目标） */
+router.add('POST', '/receivers', (_p, body: { id?: string; port?: number; label?: string }) => {
+  const id = body?.id?.trim();
+  const port = Number(body?.port);
+  if (!id || !Number.isInteger(port) || port <= 0) throw new Error('receivers 需要 { id, port(正整数) }');
+  return store.upsertReceiver(id, port, body.label);
+});
+
+/**
+ * 发起指定通道在线迁移到另一个本地接收实例。
+ * 只建迁移单、登记目标；切流由 /migrations/:id/* 步骤驱动，路由在 switch 前不变。
+ */
+router.add('POST', '/channels/:channel/migrate', (params, body: any) =>
+  migrations.start({ channel: params.channel, ...(body ?? {}) }));
+
+router.add('GET', '/migrations', () => ({ migrations: store.listMigrations() }));
+
+router.add('GET', '/migrations/:id', (params) => {
+  const m = store.getMigration(params.id);
+  if (!m) throw new Error(`migration ${params.id} not found`);
+  return m;
+});
+
+/** 步骤 1：源端拍实收边界并栅栏（幂等，可在源端重启后重放） */
+router.add('POST', '/migrations/:id/fence', async (params) => {
+  try {
+    const m = await migrations.fence(params.id);
+    return { migration: m, fence: m.fence_detail ? JSON.parse(m.fence_detail) : null };
+  } catch (e) {
+    store.setMigrationError(params.id, (e as Error).message);
+    throw e;
+  }
+});
+
+/** 步骤 2：目标端按边界播种（幂等） */
+router.add('POST', '/migrations/:id/seed', async (params) => {
+  try {
+    const m = await migrations.seed(params.id);
+    return { migration: m, seed: m.seed_detail ? JSON.parse(m.seed_detail) : null };
+  } catch (e) {
+    store.setMigrationError(params.id, (e as Error).message);
+    throw e;
+  }
+});
+
+/** 步骤 3：原子切换通道路由并 rearm 在途包 */
+router.add('POST', '/migrations/:id/switch', async (params) => {
+  try {
+    return await migrations.switch(params.id);
+  } catch (e) {
+    store.setMigrationError(params.id, (e as Error).message);
+    throw e;
+  }
+});
+
+/** 步骤 4：迁移收尾 */
+router.add('POST', '/migrations/:id/complete', async (params) => {
+  try {
+    return await migrations.complete(params.id);
+  } catch (e) {
+    store.setMigrationError(params.id, (e as Error).message);
+    throw e;
+  }
+});
+
+/** 一次驱动全部剩余步骤（CLI 与重启后续跑使用；每步持久化、幂等） */
+router.add('POST', '/migrations/:id/advance', async (params) => {
+  try {
+    return await migrations.advance(params.id);
+  } catch (e) {
+    store.setMigrationError(params.id, (e as Error).message);
+    throw e;
+  }
+});
 
 /** 验证用：盘上仍未 ACK 的记录 seq */
 router.add('GET', '/channels/:channel/pending', (params) => ({

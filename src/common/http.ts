@@ -7,8 +7,24 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
  * 抛出 HttpError 会按其 status 响应，其余异常按 500 响应。
  */
 export class HttpError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public code?: string) {
     super(message);
+    this.name = 'HttpError';
+  }
+}
+
+/** 出站 HTTP 调用失败：保留状态码与服务端业务码（如 CHANNEL_MIGRATED），便于调用方分流 */
+export class HttpCallError extends Error {
+  constructor(
+    public status: number,
+    public method: string,
+    public path: string,
+    message: string,
+    public code?: string,
+    public body?: unknown,
+  ) {
+    super(message);
+    this.name = 'HttpCallError';
   }
 }
 
@@ -60,7 +76,8 @@ export class Router {
       } catch (e) {
         if (!res.headersSent) {
           const status = e instanceof HttpError ? e.status : 500;
-          sendJson(res, status, { ok: false, error: (e as Error).message ?? String(e) });
+          const code = e instanceof HttpError ? e.code : undefined;
+          sendJson(res, status, { ok: false, error: (e as Error).message ?? String(e), ...(code ? { code } : {}) });
         }
       }
     });
@@ -120,7 +137,9 @@ export async function httpCall<T = any>(
           let parsed: any;
           try { parsed = text ? JSON.parse(text) : {}; } catch { parsed = { ok: false, error: text }; }
           if ((res.statusCode ?? 500) >= 400 || parsed.ok === false) {
-            return reject(new Error(`HTTP ${res.statusCode} ${method} ${path}: ${parsed.error ?? text}`));
+            const msg = `HTTP ${res.statusCode} ${method} ${path}: ${parsed.error ?? text}`;
+            reject(new HttpCallError(res.statusCode ?? 500, method, path, msg, parsed.code as string | undefined, parsed));
+            return;
           }
           resolve(parsed.data as T);
         });
