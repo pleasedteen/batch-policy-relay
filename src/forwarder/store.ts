@@ -52,6 +52,11 @@ CREATE INDEX IF NOT EXISTS idx_packets_channel_state
 CREATE INDEX IF NOT EXISTS idx_packets_due
   ON packets(state, next_send_at);
 CREATE INDEX IF NOT EXISTS idx_packet_recs_record ON packet_recs(record_id);
+-- 开销计数器（持久化，重启不清零）：合并投递 HTTP 请求数
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value INTEGER NOT NULL
+);
 `;
 
 export interface ChannelRow {
@@ -106,8 +111,8 @@ export class ForwarderStore {
      VALUES(?,?,?,?,?, 'inflight', ?, ?, ?)`,
   );
   private pInsertLink = this.db.prepare('INSERT INTO packet_recs VALUES(?,?,?)');
-  private pDuePacket = this.db.prepare(
-    "SELECT * FROM packets WHERE state='inflight' AND next_send_at<=? ORDER BY next_send_at LIMIT 1",
+  private pDuePackets = this.db.prepare(
+    "SELECT * FROM packets WHERE state='inflight' AND next_send_at<=? ORDER BY next_send_at LIMIT ?",
   );
   private pRecsOfPacket = this.db.prepare(
     `SELECT r.seq, r.payload FROM packet_recs pr JOIN records r ON r.id=pr.record_id
@@ -131,6 +136,63 @@ export class ForwarderStore {
   private pSetWatermark = this.db.prepare(
     'UPDATE channels SET watermark=?, updated_at=? WHERE channel=?',
   );
+  /**
+   * 取最多 limit 个到期的在途包（含完整记录），用于合并投递/重试。
+   * 检查规模与在途窗口同阶，与历史/积压总量无关。无则返回空数组。
+   */
+  duePackets(now: number, limit: number): PacketWithRecords[] {
+    const rows = this.pDuePackets.all(now, limit) as {
+      id: number; packet_key: string; channel: string; spec_version: number;
+      first_seq: number; last_seq: number;
+    }[];
+    return rows.map((row) => {
+      const recs = this.pRecsOfPacket.all(row.id) as { seq: number; payload: string }[];
+      return {
+        id: row.id,
+        packetKey: row.packet_key,
+        channel: row.channel,
+        specVersion: row.spec_version,
+        firstSeq: row.first_seq,
+        lastSeq: row.last_seq,
+        seqs: recs.map((r) => r.seq),
+        records: recs,
+      };
+    });
+  }
+
+  /** 每实际发出一次合并投递 HTTP 请求计 1（无论成败；黑洞夹具短路口不计） */
+  bumpDeliveryRequests(): void {
+    this.pBumpMeta.run('delivery_requests');
+  }
+
+  metaValue(key: string): number {
+    return Number((this.pGetMeta.get(key) as { value: number } | undefined)?.value ?? 0);
+  }
+
+  /** 验证/排查用：导出包清单（默认按通道与首 seq 排序） */
+  listPackets(channel?: string) {
+    const sql = channel
+      ? 'SELECT packet_key, channel, spec_version, first_seq, last_seq, state, attempts FROM packets WHERE channel=? ORDER BY first_seq, packet_key'
+      : 'SELECT packet_key, channel, spec_version, first_seq, last_seq, state, attempts FROM packets ORDER BY channel, first_seq';
+    const rows = (channel ? this.db.prepare(sql).all(channel) : this.db.prepare(sql).all()) as {
+      packet_key: string; channel: string; spec_version: number;
+      first_seq: number; last_seq: number; state: string; attempts: number;
+    }[];
+    return rows.map((r) => ({
+      packetKey: r.packet_key,
+      channel: r.channel,
+      specVersion: r.spec_version,
+      firstSeq: r.first_seq,
+      lastSeq: r.last_seq,
+      state: r.state,
+      attempts: r.attempts,
+    }));
+  }
+  private pBumpMeta = this.db.prepare(
+    `INSERT INTO meta(key, value) VALUES(?, 1)
+     ON CONFLICT(key) DO UPDATE SET value = value + 1`,
+  );
+  private pGetMeta = this.db.prepare('SELECT value FROM meta WHERE key=?');
 
   constructor() {
     // db 已在字段声明处初始化；保留构造函数便于未来扩展
@@ -259,26 +321,6 @@ export class ForwarderStore {
     }
   }
 
-  /** 取一个到期的在途包（含完整记录），用于发送/重试。无则返回 undefined。 */
-  nextDuePacket(now: number): PacketWithRecords | undefined {
-    const row = this.pDuePacket.get(now) as
-      | { id: number; packet_key: string; channel: string; spec_version: number;
-          first_seq: number; last_seq: number }
-      | undefined;
-    if (!row) return undefined;
-    const recs = this.pRecsOfPacket.all(row.id) as { seq: number; payload: string }[];
-    return {
-      id: row.id,
-      packetKey: row.packet_key,
-      channel: row.channel,
-      specVersion: row.spec_version,
-      firstSeq: row.first_seq,
-      lastSeq: row.last_seq,
-      seqs: recs.map((r) => r.seq),
-      records: recs,
-    };
-  }
-
   markAttempt(packetId: number, nextSendAt: number, error: string | null): void {
     this.pMarkAttempt.run(nextSendAt, error, Date.now(), packetId);
   }
@@ -367,7 +409,7 @@ export class ForwarderStore {
         ackedPackets: acked,
       };
     });
-    return { channels };
+    return { channels, deliveryRequests: this.metaValue('delivery_requests') };
   }
 
   /** 验证/排查用：导出某通道仍在盘上（未 ACK）的记录 seq */
@@ -394,7 +436,7 @@ export class ForwarderStore {
   queryPlans(): { name: string; detail: string }[] {
     const probes: [string, string][] = [
       ['unassigned_scan', this.pUnassigned.sourceSQL ?? ''],
-      ['due_packet', this.pDuePacket.sourceSQL ?? ''],
+      ['due_packets', this.pDuePackets.sourceSQL ?? ''],
     ];
     const out: { name: string; detail: string }[] = [];
     for (const [name, sql] of probes) {

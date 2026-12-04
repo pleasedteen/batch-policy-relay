@@ -1,6 +1,6 @@
 /**
  * 一键验证（npm run verify）：在独立 data 目录与端口上拉起三端，
- * 跑完 6 个带故障夹具的阶段并输出可读报告，目标 80 秒内完成（依赖安装时间另计）。
+ * 跑完 9 个带故障夹具的阶段并输出可读报告，目标 80 秒内完成（依赖安装时间另计）。
  *
  * 阶段：
  *  1. 基础语义：先落盘、凑满一包、手动 flush 尾部；不丢不重不乱序
@@ -9,6 +9,9 @@
  *  4. 三端独立重启：恢复后继续发布/回退/投递
  *  5. 回退：已切换服务回到各自发布前规格
  *  6. 有界性：续传位置检查不随历史/积压线性增长（EXPLAIN + 千条积压实测）
+ *  7. 合并投递开销：64 通道同时就绪 ≤8 次 HTTP 请求 / ≤8 次接收库事务；空闲小包 ≤1 节拍
+ *  8. 混送裁决：坏包/缺前序不阻塞同批其他包，暂存不触发发送端清理，补齐后按序确认
+ *  9. 丢失整批回执 + 分别重启：各逻辑包只入账一次，内容/顺序/包边界一致，手动尾包保留边界
  */
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -39,11 +42,17 @@ const get = <T = any>(port: number, path: string) => httpCall<T>('GET', port, pa
 interface RecvStats {
   channels: { channel: string; watermark: number; accepted: number; bufferedPackets: number }[];
   totalAccepted: number;
+  deliveryRequests: number;
+  ingestTx: number;
 }
 interface FwdStats {
   channels: { channel: string; specVersion: number; batchSize: number; watermark: number;
     pendingRecords: number; inflightPackets: number; supersededPackets: number; ackedPackets: number }[];
+  deliveryRequests: number;
 }
+interface RecvPacket { packetKey: string; channel: string; firstSeq: number; lastSeq: number; specVersion: number; state: string }
+/** 转发服务节拍（与 harness startService 默认 tickMs 一致） */
+const TICK_MS = 80;
 interface DumpRow { seq: number; payload: string; packetKey: string }
 
 async function register(channel: string, group: string, batchSize = 3): Promise<void> {
@@ -273,7 +282,7 @@ async function main(): Promise<void> {
   // 重启 forwarder 测接手耗时（恢复后续传位置检查不能扫历史）
   const tRestart = Date.now();
   await stopService(forwarder2);
-  const forwarder3 = startService('forwarder', PORTS, ROOT);
+  let forwarder3 = startService('forwarder', PORTS, ROOT);
   await waitHealthy(forwarder3);
   const restartMs = Date.now() - tRestart;
   check('forwarder 带 1200 条积压重启后快速就绪', restartMs < 4000, `restart=${restartMs}ms`);
@@ -281,7 +290,7 @@ async function main(): Promise<void> {
   check('重启后续传探测耗时与重启前同阶', Math.abs(bench2.avgUs - bench.avgUs) < 1500,
     `before=${bench.avgUs.toFixed(2)}us after=${bench2.avgUs.toFixed(2)}us`);
   // 恢复接收端，积压全部收敛，验证最终一致
-  const receiver4 = startService('receiver', PORTS, ROOT);
+  let receiver4 = startService('receiver', PORTS, ROOT);
   await waitHealthy(receiver4);
   await expectAccepted('heavy', 1800, 'h-hist', '积压收敛');
   await waitFor('forwarder 盘上 heavy 记录全部清空', async () =>
@@ -295,6 +304,151 @@ async function main(): Promise<void> {
   await waitFor('forwarder 盘上 heavy2 记录全部清空', async () =>
     (await fwdChannel('heavy2')).pendingRecords === 0 && (await fwdChannel('heavy2')).inflightPackets === 0, 20000);
 
+  // ---------- 阶段 7：合并投递开销 ----------
+  section('阶段 7 合并投递：64 通道同时就绪 ≤8 次请求 / ≤8 次接收事务；空闲小包 ≤1 节拍');
+  // 7a 空闲链路：单个就绪小包最多等一个转发节拍即被合并批带走
+  await register('idle1', 'g9', 1);
+  const tIdle = Date.now();
+  await post(F, '/channels/idle1/records/bulk', { payloads: ['idle-1'], clientKey: 'verify' });
+  await waitFor('idle1 收下 1 条', async () =>
+    (await recvStats()).channels.find((c) => c.channel === 'idle1')?.accepted === 1, 5000, 25);
+  const idleMs = Date.now() - tIdle;
+  check('空闲链路单个就绪小包最多等一个转发节拍', idleMs <= TICK_MS + 400,
+    `latency=${idleMs}ms, tick=${TICK_MS}ms`);
+  // 7b 64 通道同时就绪：黑洞蓄积 64 个单条记录包，一次放行，测投递请求数与接收库事务数
+  const bulkChannels = Array.from({ length: 64 }, (_, i) => `c${String(i + 1).padStart(2, '0')}`);
+  await post(F, '/debug/blackhole', { on: true });
+  for (const ch of bulkChannels) await post(P, '/channels', { channel: ch, group: 'gb', batchSize: 1 });
+  for (const ch of bulkChannels) {
+    await post(F, `/channels/${ch}/records/bulk`, { payloads: [`${ch}-rec-1`], clientKey: 'verify' });
+  }
+  await waitFor('64 通道各有 1 个在途小包', async () => {
+    const s = await fwdStats();
+    return bulkChannels.every((ch) => s.channels.find((c) => c.channel === ch)?.inflightPackets === 1);
+  }, 15000);
+  const recvBefore = await recvStats();
+  const fwdBefore = await fwdStats();
+  await post(F, '/debug/blackhole', { on: false });
+  await waitFor('64 个小包全部收下', async () => {
+    const s = await recvStats();
+    return bulkChannels.every((ch) => s.channels.find((c) => c.channel === ch)?.accepted === 1);
+  }, 15000, 50);
+  const recvAfter = await recvStats();
+  const fwdAfter = await fwdStats();
+  const reqDelta = recvAfter.deliveryRequests - recvBefore.deliveryRequests;
+  const txDelta = recvAfter.ingestTx - recvBefore.ingestTx;
+  const fwdReqDelta = fwdAfter.deliveryRequests - fwdBefore.deliveryRequests;
+  check('64 个同时就绪的小包合并投递，HTTP 投递请求 ≤8 次',
+    reqDelta >= 1 && reqDelta <= 8 && fwdReqDelta <= 8,
+    `receiver 计 ${reqDelta} 次，forwarder 计 ${fwdReqDelta} 次（64 包 ÷ 8 包/批 = 8 批）`);
+  check('接收库事务 ≤8 次（一次合并投递只提交一个事务）', txDelta >= 1 && txDelta <= 8, `tx=${txDelta}`);
+  const dumpAll = await get<Record<string, DumpRow[]>>(R, '/dump?limit=10000');
+  const bulkOk = bulkChannels.every((ch) => {
+    const rows = dumpAll[ch] ?? [];
+    return rows.length === 1 && rows[0].seq === 1 && rows[0].payload === `${ch}-rec-1`;
+  });
+  check('64 通道实收内容与发送完全一致（不丢不重）', bulkOk);
+
+  // ---------- 阶段 8：混送裁决 ----------
+  section('阶段 8 混送裁决：坏包/缺前序不阻塞同批其他包，暂存不触发清理，补齐后按序确认');
+  await register('mix', 'g8', 1);
+  await register('mixpeer', 'g8', 1);
+  await post(F, '/debug/blackhole', { on: true });
+  await post(F, '/channels/mix/records/bulk', { payloads: ['m-1', 'm-2', 'm-3'], clientKey: 'verify' });
+  await post(F, '/channels/mixpeer/records/bulk', { payloads: ['p-1', 'p-2'], clientKey: 'verify' });
+  await waitFor('mix/mixpeer 在途小包形成', async () => {
+    const s = await fwdStats();
+    return s.channels.find((c) => c.channel === 'mix')?.inflightPackets === 3
+      && s.channels.find((c) => c.channel === 'mixpeer')?.inflightPackets === 2;
+  }, 10000);
+  const mixInflight = await get<{ packetKey: string; firstSeq: number }[]>(F, '/debug/packets?channel=mix');
+  const mixHead = mixInflight.find((p) => p.firstSeq === 1);
+  if (!mixHead) throw new Error('mix 首包不存在');
+  // 夹具：首包按坏包拒收 3 次；同批的 mix 后续包将因缺前序被暂存，mixpeer 不受影响
+  await post(R, '/debug/reject', { packetKey: mixHead.packetKey, times: 3 });
+  await post(F, '/debug/blackhole', { on: false });
+  await waitFor('混送中可交付包整包入账、缺前序包暂存', async () => {
+    const s = await recvStats();
+    return s.channels.find((c) => c.channel === 'mixpeer')?.accepted === 2
+      && s.channels.find((c) => c.channel === 'mix')?.bufferedPackets === 2;
+  }, 8000, 50);
+  const midRecv = await recvStats();
+  const midMixR = midRecv.channels.find((c) => c.channel === 'mix');
+  const midPeerR = midRecv.channels.find((c) => c.channel === 'mixpeer');
+  check('混送遇坏包/缺前序时，其他可交付包仍整包入账',
+    midPeerR?.accepted === 2 && midMixR?.bufferedPackets === 2 && (midMixR?.accepted ?? 0) === 0,
+    `mixpeer accepted=${midPeerR?.accepted}, mix buffered=${midMixR?.bufferedPackets} accepted=${midMixR?.accepted ?? 0}`);
+  const midFwd = await fwdStats();
+  const midMixF = midFwd.channels.find((c) => c.channel === 'mix');
+  const midPeerF = midFwd.channels.find((c) => c.channel === 'mixpeer');
+  check('仅暂存的包不触发发送端清理（在途与落盘记录都保留）',
+    midMixF?.inflightPackets === 3 && midMixF?.pendingRecords === 3
+    && midPeerF?.inflightPackets === 0 && midPeerF?.pendingRecords === 0,
+    `mix inflight=${midMixF?.inflightPackets} pending=${midMixF?.pendingRecords}, mixpeer inflight=${midPeerF?.inflightPackets}`);
+  await waitFor('缺口补齐后 mix 按序全部入账', async () =>
+    (await recvStats()).channels.find((c) => c.channel === 'mix')?.accepted === 3, 15000, 50);
+  await waitFor('mix 全部确认并清理', async () => {
+    const c = await fwdChannel('mix');
+    return c.inflightPackets === 0 && c.pendingRecords === 0;
+  }, 15000);
+  const mixRows = await acceptedOf('mix', 10);
+  check('缺口补齐后按通道序号交付且只入账一次',
+    mixRows.length === 3 && mixRows.every((r, i) => r.seq === i + 1 && r.payload === `m-${i + 1}`),
+    `rows=${mixRows.map((r) => `${r.seq}:${r.payload}`).join(',')}`);
+  const mixRecvPkts = await get<RecvPacket[]>(R, '/packets?channel=mix');
+  check('mix 三个逻辑包全部 accepted、边界保持 [1][2][3]',
+    mixRecvPkts.length === 3 && mixRecvPkts.every((p) => p.state === 'accepted')
+    && mixRecvPkts.map((p) => `${p.firstSeq}-${p.lastSeq}`).join(',') === '1-1,2-2,3-3',
+    mixRecvPkts.map((p) => `${p.firstSeq}-${p.lastSeq}:${p.state}`).join(','));
+
+  // ---------- 阶段 9：丢失整批回执 + 分别重启 ----------
+  section('阶段 9 实收后丢失整批回执，分别重启转发端/接收端：只入账一次、边界保持');
+  for (const [channel, mode] of [['lost1', 'fwd'], ['lost2', 'recv']] as const) {
+    await register(channel, 'g9', 2);
+    await post(R, '/debug/drop-response', { on: true });
+    await post(F, `/channels/${channel}/records/bulk`, {
+      payloads: [1, 2, 3, 4, 5].map((i) => `${channel}-${i}`), clientKey: 'verify',
+    });
+    await post(F, `/channels/${channel}/flush`, {}); // 手动尾包 [seq5]，应保留自身边界
+    await waitFor(`${channel} 接收端实收 5 条（回执已丢）`, async () =>
+      (await recvStats()).channels.find((c) => c.channel === channel)?.accepted === 5, 10000, 50);
+    const mid = await fwdChannel(channel);
+    check(`${channel} 回执丢失期间发送端不清理（3 在途包、5 条记录保留）`,
+      mid.inflightPackets === 3 && mid.pendingRecords === 5,
+      `inflight=${mid.inflightPackets}, pending=${mid.pendingRecords}`);
+    if (mode === 'fwd') {
+      // 丢回执夹具在 receiver 进程内，重启转发端期间保持开启；恢复后关闭夹具让重投拿到回执
+      await stopService(forwarder3);
+      forwarder3 = startService('forwarder', PORTS, ROOT);
+      await waitHealthy(forwarder3);
+      process.stdout.write(`  [夹具] forwarder 已重启（${channel} 回执丢失后有 3 个未确认在途包）\n`);
+      await post(R, '/debug/drop-response', { on: false });
+    } else {
+      // 重启接收端：夹具随进程消失；已收数据在盘上，重投按 packetKey 幂等
+      await stopService(receiver4);
+      receiver4 = startService('receiver', PORTS, ROOT);
+      await waitHealthy(receiver4);
+      process.stdout.write(`  [夹具] receiver 已重启（${channel} 已实收 5 条、发送端未获回执）\n`);
+    }
+    await waitFor(`${channel} 重启后重投收敛`, async () => {
+      const s = await recvStats();
+      const c = s.channels.find((x) => x.channel === channel);
+      const f = await fwdChannel(channel);
+      return c?.accepted === 5 && f.inflightPackets === 0 && f.pendingRecords === 0;
+    }, 20000, 100);
+    const rows = await acceptedOf(channel, 10);
+    check(`${channel} 重投后各逻辑包仍只入账一次（5 条不丢不重不乱序）`,
+      rows.length === 5 && rows.every((r, i) => r.seq === i + 1 && r.payload === `${channel}-${i + 1}`),
+      `rows=${rows.length}, seqs=${rows.map((r) => r.seq).join(',')}`);
+    const pkts = await get<RecvPacket[]>(R, `/packets?channel=${channel}`);
+    const boundaries = pkts.map((p) => `${p.firstSeq}-${p.lastSeq}`).join(',');
+    const tail = pkts.find((p) => p.firstSeq === 5);
+    check(`${channel} 内容/顺序/包边界一致，手动尾包保留自身边界 [5-5]`,
+      pkts.length === 3 && boundaries === '1-2,3-4,5-5' && pkts.every((p) => p.state === 'accepted')
+      && rows[4]?.packetKey === tail?.packetKey,
+      `boundaries=${boundaries}, tail=${tail?.packetKey ?? '-'}`);
+  }
+
   // ---------- 总验收 ----------
   section('最终一致性总检');
   const finalRecv = await recvStats();
@@ -305,7 +459,11 @@ async function main(): Promise<void> {
     ch: c.channel, pending: c.pendingRecords, inflight: c.inflightPackets,
   }))));
   check('接收端无缓冲缺口包', noBuffered);
-  const totalSent = { alpha: 21, beta: 11, gamma: 4, delta: 11, heavy: 1800, heavy2: 2400 };
+  const totalSent: Record<string, number> = {
+    alpha: 21, beta: 11, gamma: 4, delta: 11, heavy: 1800, heavy2: 2400,
+    idle1: 1, mix: 3, mixpeer: 2, lost1: 5, lost2: 5,
+  };
+  for (const ch of bulkChannels) totalSent[ch] = 1;
   let totalsOk = true;
   for (const [ch, n] of Object.entries(totalSent)) {
     const got = finalRecv.channels.find((c) => c.channel === ch)?.accepted ?? 0;

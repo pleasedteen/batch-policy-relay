@@ -40,6 +40,7 @@ export function startService(
     FORWARDER_TICK_MS: String(tickMs),
     PUBLISHER_TICK_MS: String(tickMs),
     MAX_INFLIGHT: '8',
+    SHIPMENT_MAX_PACKETS: '8',
     NODE_NO_WARNINGS: '1',
   };
   const out = openSync(logFile, 'a');

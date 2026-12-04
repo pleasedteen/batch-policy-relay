@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { openDb } from '../common/config.ts';
+import type { PacketReceipt } from '../common/types.ts';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS accepted (
@@ -30,6 +31,11 @@ CREATE TABLE IF NOT EXISTS buffered_records (
 CREATE TABLE IF NOT EXISTS channel_state (
   channel   TEXT PRIMARY KEY,
   watermark INTEGER NOT NULL            -- 已连续收下的最大 seq
+);
+-- 开销计数器（持久化，重启不清零）：投递请求数 / 接收库事务提交数
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_packets_pending ON packets(channel, firstSeq) WHERE state='buffered';
 `;
@@ -69,38 +75,83 @@ export class ReceiverStore {
     'SELECT seq, payload FROM buffered_records WHERE packetKey=? ORDER BY seq',
   );
   private pDelBuffered = this.db.prepare('DELETE FROM buffered_records WHERE packetKey=?');
+  private pBumpMeta = this.db.prepare(
+    `INSERT INTO meta(key, value) VALUES(?, 1)
+     ON CONFLICT(key) DO UPDATE SET value = value + 1`,
+  );
+  private pGetMeta = this.db.prepare('SELECT value FROM meta WHERE key=?');
 
   constructor() {
     // db 已在字段声明处初始化
   }
 
   /**
-   * 整包收下，保证每个通道不丢、不重、顺序与输入一致：
-   * 1. 包已见过（重试/重复投递/重组后与已收区间重叠）→ 幂等成功，绝不重复收下
-   * 2. 包首 seq 恰为水位+1 → 立即整包收下，并连带收下所有已缓冲的接续包
-   * 3. 包落在水位之后（乱序到达）→ 落库缓冲，等前序补齐后按序连收
+   * 单包投递（兼容入口）：与合并投递共享同一裁决逻辑，
+   * 同样计 1 次投递请求 + 1 次接收库事务。
    */
-  ingest(p: InboundPacket): {
-    duplicate: boolean;
-    newlyAccepted: number;
-    watermark: number;
-    /** 该包（按 packetKey）是否已被接收端完整收下；发送端只据此确认单个包 */
-    packetAccepted: boolean;
-  } {
+  ingestOne(p: InboundPacket): Omit<PacketReceipt, 'packetKey'> {
     validate(p);
     const now = Date.now();
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const result = this.doIngest(p, now);
+      const r = this.doIngest(p, now);
+      this.pBumpMeta.run('delivery_requests');
+      this.pBumpMeta.run('ingest_tx');
       this.db.exec('COMMIT');
-      return result;
+      return r;
     } catch (e) {
       this.db.exec('ROLLBACK');
       throw e;
     }
   }
 
-  private doIngest(p: InboundPacket, now: number) {
+  /**
+   * 合并投递（shipment）：多个逻辑包一次 HTTP 请求、接收库一个事务。
+   * 逐包独立裁决——坏包只影响自身（记入回执 error），缺前序的包整包暂存，
+   * 其余可交付包仍整包入账并随本事务一起提交；逐包回执供发送端只清理已确认包。
+   */
+  ingestBatch(
+    packets: InboundPacket[],
+    isRejected?: (packetKey: string) => boolean,
+  ): { results: PacketReceipt[] } {
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const results: PacketReceipt[] = [];
+      for (const p of packets) {
+        const key = typeof p?.packetKey === 'string' ? p.packetKey : '';
+        try {
+          if (isRejected?.(key)) throw new Error('fault-injection: packet rejected (bad packet)');
+          validate(p);
+          results.push({ packetKey: key, ...this.doIngest(p, now) });
+        } catch (e) {
+          results.push({
+            packetKey: key,
+            duplicate: false,
+            newlyAccepted: 0,
+            watermark: this.watermark(typeof p?.channel === 'string' ? p.channel : ''),
+            packetAccepted: false,
+            error: (e as Error).message,
+          });
+        }
+      }
+      this.pBumpMeta.run('delivery_requests');
+      this.pBumpMeta.run('ingest_tx');
+      this.db.exec('COMMIT');
+      return { results };
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  /**
+   * 整包裁决，保证每个通道不丢、不重、顺序与输入一致（在调用方的事务内执行）：
+   * 1. 包已见过（重试/重复投递/重组后与已收区间重叠）→ 幂等成功，绝不重复收下
+   * 2. 包首 seq 恰为水位+1 → 立即整包收下，并连带收下所有已缓冲的接续包
+   * 3. 包落在水位之后（乱序到达）→ 落库缓冲，等前序补齐后按序连收
+   */
+  private doIngest(p: InboundPacket, now: number): Omit<PacketReceipt, 'packetKey'> {
     const seen = this.pSelectPacket.get(p.packetKey);
     const wm = this.watermark(p.channel);
 
@@ -193,12 +244,16 @@ export class ReceiverStore {
   }
 
   stats() {
+    // 通道集合取 水位表 ∪ 见过的包：只有暂存包（尚无水位）的通道也要可见
     const channels = this.db
       .prepare(
-        `SELECT cs.channel, cs.watermark,
-                (SELECT COUNT(*) FROM accepted a WHERE a.channel=cs.channel) AS accepted,
-                (SELECT COUNT(*) FROM packets p WHERE p.channel=cs.channel AND p.state='buffered') AS bp
-         FROM channel_state cs ORDER BY cs.channel`,
+        `SELECT c.channel AS channel,
+                COALESCE(cs.watermark, 0) AS watermark,
+                (SELECT COUNT(*) FROM accepted a WHERE a.channel=c.channel) AS accepted,
+                (SELECT COUNT(*) FROM packets p WHERE p.channel=c.channel AND p.state='buffered') AS bp
+         FROM (SELECT channel FROM channel_state UNION SELECT channel FROM packets) c
+         LEFT JOIN channel_state cs ON cs.channel=c.channel
+         ORDER BY c.channel`,
       )
       .all() as { channel: string; watermark: number; accepted: number; bp: number }[];
     const totalAccepted = (this.db.prepare('SELECT COUNT(*) c FROM accepted').get() as { c: number }).c;
@@ -210,7 +265,15 @@ export class ReceiverStore {
         bufferedPackets: c.bp,
       })),
       totalAccepted,
+      /** 开销计数：投递请求次数（含合并投递，一次请求计 1） */
+      deliveryRequests: this.metaValue('delivery_requests'),
+      /** 开销计数：接收库事务提交次数（一次合并投递只提交 1 个事务） */
+      ingestTx: this.metaValue('ingest_tx'),
     };
+  }
+
+  private metaValue(key: string): number {
+    return Number((this.pGetMeta.get(key) as { value: number } | undefined)?.value ?? 0);
   }
 
   /** 验证/排查用：接收端见过的包 */

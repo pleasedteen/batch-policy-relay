@@ -24,7 +24,7 @@ npm run stop         # 另开终端，按端口停止三端
 
 默认端口 `receiver=7101 / forwarder=7102 / publisher=7103`，数据在 `./data/`。
 均可通过环境变量覆盖：`RECEIVER_PORT`、`FORWARDER_PORT`、`PUBLISHER_PORT`、`DATA_DIR`、
-`FORWARDER_TICK_MS`、`PUBLISHER_TICK_MS`、`MAX_INFLIGHT`。
+`FORWARDER_TICK_MS`、`PUBLISHER_TICK_MS`、`MAX_INFLIGHT`、`SHIPMENT_MAX_PACKETS`（一次合并投递最多携带的逻辑包数，默认 8）。
 
 ### 值班操作 CLI
 
@@ -56,8 +56,8 @@ npm run cli -- receiver-dump [channel]      # 接收端实际收下的记录
 npm run verify
 ```
 
-一条命令在**独立临时目录与端口**上拉起三端，约 10 秒（预算 80 秒，依赖安装时间另计）跑完
-6 个阶段、41 项断言并输出可读结果，结束自动回收进程。数据与三端日志保留在输出的临时目录里。
+一条命令在**独立临时目录与端口**上拉起三端，约 13 秒（预算 80 秒，依赖安装时间另计）跑完
+9 个阶段、55 项断言并输出可读结果，结束自动回收进程。数据与三端日志保留在输出的临时目录里。
 
 | 阶段 | 夹具 / 场景 | 验证的保证 |
 | --- | --- | --- |
@@ -67,17 +67,23 @@ npm run verify
 | 4 三端独立重启 | 依次重启 forwarder / publisher / receiver | 恢复后继续投递、继续发布；在途重试收敛；历史不丢 |
 | 5 回退 | 对已多次切换的组执行回退 | 各通道回到各自最近一次发布前规格，回退后投递正常 |
 | 6 有界性 | 600 条已收历史 + 1200/2400 条积压、带积压重启 | 续传位置检查走覆盖索引、常数级耗时，不随历史/积压线性增长 |
+| 7 合并投递开销 | 64 通道各 1 个单条记录包同时就绪；空闲链路单包 | 健康链路 ≤8 次 HTTP 投递请求、接收库 ≤8 次事务；空闲小包最多等一个转发节拍 |
+| 8 混送裁决 | 同批混入坏包 + 缺前序的包 | 其他可交付包仍整包入账；仅暂存的包不触发发送端清理；缺口补齐后按通道序号交付并确认 |
+| 9 丢回执+重启 | 实收后丢失整批回执，分别重启转发端/接收端 | 各逻辑包只入账一次；内容、顺序、包边界一致；手动尾包保留自身边界 |
 
 输出末尾是逐条 `✅/❌` 报告，例如：
 
 ```
 ✅ 旧在途包被作废为 superseded 并按新规格重组  (size=2, superseded=1, inflight=1)
-✅ 续传探测耗时不随积压量级线性增长（300→2400 条同阶）  (300条=80.6us, 2400条=72.9us)
-结果: 41/41 通过，耗时 10.5s（预算 80s）
+✅ 64 个同时就绪的小包合并投递，HTTP 投递请求 ≤8 次  (receiver 计 8 次，forwarder 计 8 次)
+✅ 接收库事务 ≤8 次（一次合并投递只提交一个事务）  (tx=8)
+结果: 55/55 通过，耗时 12.8s（预算 80s）
 ```
 
 > 故障夹具也可手工驱动：`POST /debug/blackhole {"on":true}` 让转发端投递全部强制失败
 >（模拟 ACK 黑洞），`{"on":false}` 立即重置退避并续投。
+> 接收端另有 `POST /debug/drop-response {"on":true}`（实收后丢失整批回执）与
+> `POST /debug/reject {"packetKey":"...","times":N}`（把指定包当坏包拒收 N 次）两个夹具。
 
 ---
 
@@ -101,7 +107,24 @@ npm run verify
 - 在途包投递失败按轻量指数退避重试（100ms 起、上限 1s）；故障恢复时 `rearmInflight`
   立即清零退避与失败计数，秒级续投。
 
-### 3.3 规格切换、重组与迟到的 ACK
+### 3.3 合并投递（shipment）：降低 HTTP 与接收库事务开销
+
+- 发送阶段把各通道**到期的在途包**按每请求最多 `SHIPMENT_MAX_PACKETS`（默认 8）个**逻辑包**
+  合并成一次 `POST /packets/batch`；64 个通道各 1 个小包同时就绪时，健康链路只需 8 次请求。
+  运输层合并**不改任何包边界**：每个逻辑包仍带自己的 `packetKey` 与 seq 区间，手动尾包保留自身边界。
+- 空闲链路不凑批：单个就绪小包在本节拍即随批发出，**最多等一个转发节拍**。
+- 接收端对整批**只开一个 SQLite 事务**，逐包独立裁决、逐包回执：
+  坏包只拒自身（回执带 `error`）、缺前序的包整包暂存（回执 `packetAccepted=false`）、
+  其余可交付包**仍整包入账**并随该事务一起提交——64 个小包混送最多 8 次接收库事务。
+- 发送端只凭 `packetAccepted=true` 的回执清理对应包；**暂存的包不触发任何清理**，
+  保持在途稍后重试。缺口补齐后接收端 `drain` 按通道序号连收，重投拿到确认后才清理。
+- 批内包按 `通道+首seq` 排序，同一通道的多个包在一次混送中也按序号交付。
+- 实收后**丢失整批回执**（连接断开/超时）：发送端整批保持在途并幂等重投，
+  接收端按 `packetKey` 去重，各逻辑包仍只入账一次；重启转发端或接收端均不改变该结论。
+- 开销可观测：接收端 `/stats` 持久化计数 `deliveryRequests`（投递请求数）与
+  `ingestTx`（接收库事务提交数），转发端 `/stats` 持久化计数 `deliveryRequests`。
+
+### 3.4 规格切换、重组与迟到的 ACK
 
 - 切换规格是转发端的一个事务：更新规格版本，并把该通道**所有在途旧包置 `superseded`**；
   已 `acked` 的包保持原样。
@@ -111,7 +134,7 @@ npm run verify
 - 发送端水位 = 从当前水位起、第一个仍在途包之前的连续确认位置，正确处理**乱序确认**。
 - 于是“接收端在线但旧包 ACK 迟迟不到”时规格照样切换，其他通道照常投递。
 
-### 3.4 暂停 / 继续 / 回退
+### 3.5 暂停 / 继续 / 回退
 
 - 暂停标记只存在于发布端。调度器对**暂停组**只拦住尚未启动的批次；已在切换中的单项继续完成。
   转发服务对暂停无感知，记录接收与投递完全不受影响。
@@ -120,7 +143,7 @@ npm run verify
 - 每次成功发布都留一个**回退点**（记录该通道发布前的 `batchSize`）；回退即生成回退批次，
   把各通道切回各自最近一次发布前规格，成功后消费该回退点。
 
-### 3.5 重启恢复
+### 3.6 重启恢复
 
 三端状态全部在 SQLite（WAL），进程无内存态：
 
@@ -128,7 +151,7 @@ npm run verify
 - 发布端重启：恢复 `switching` 半成品，批次继续驱动，并对转发端做初始规格对账；
 - 接收端重启：水位、已收记录、缓冲包全部持久化，重复投递幂等。
 
-### 3.6 有界性（不随历史/积压线性增长）
+### 3.7 有界性（不随历史/积压线性增长）
 
 续传位置的确定只依赖**窗口大小**而非历史总量：
 
@@ -150,13 +173,15 @@ npm run verify
 - `POST /channels/:channel/records` `{payload}` / `.../records/bulk` `{payloads[]}` 记录先落盘
 - `POST /channels/:channel/spec` `{batchSize}` 切换规格并作废旧在途包
 - `POST /channels/:channel/flush` 手动发出尾部
-- `GET /stats`、`GET /channels`、`GET /channels/:channel/pending`
-- `GET /debug/plans`、`GET /debug/bench/:channel`、`POST /debug/blackhole`
+- `GET /stats`（含 `deliveryRequests` 投递请求计数）、`GET /channels`、`GET /channels/:channel/pending`
+- `GET /debug/plans`、`GET /debug/bench/:channel`、`POST /debug/blackhole`、`GET /debug/packets`
 
 **receiver（默认 7101）**
 
-- `POST /packets` 整包投递（幂等），返回 `{duplicate, newlyAccepted, watermark, packetAccepted}`
-- `GET /stats`、`GET /dump`、`GET /packets`、`GET /health`
+- `POST /packets/batch` 合并投递（一次请求携带多个逻辑包，接收库一个事务，逐包回执 `{results[]}`）
+- `POST /packets` 单包投递（兼容入口，幂等），返回 `{duplicate, newlyAccepted, watermark, packetAccepted}`
+- `GET /stats`（含 `deliveryRequests` / `ingestTx` 开销计数）、`GET /dump`、`GET /packets`、`GET /health`
+- `POST /debug/drop-response`、`POST /debug/reject`（故障夹具：丢整批回执 / 拒收坏包）
 
 **publisher（默认 7103）**
 
@@ -177,6 +202,6 @@ src/
   cli/         值班操作 CLI
 scripts/
   dev-up.ts / dev-down.ts   本地一键启停
-  verify.ts                 一键验证（6 阶段 41 项断言）
+  verify.ts                 一键验证（9 阶段 55 项断言）
   harness.ts                验证用进程管理与等待工具
 ```

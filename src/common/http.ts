@@ -50,18 +50,27 @@ export class Router {
 
   listen(port: number, name: string): Promise<Server> {
     const server = createServer(async (req, res) => {
+      // 故障夹具可能提交后直接断开连接（丢失回执），断连产生的 error 事件不视为服务故障
+      res.on('error', () => {});
+      /** 连接仍可写时才回包；被夹具断开的连接静默跳过 */
+      const reply = (status: number, payload: unknown) => {
+        if (res.headersSent || res.writableEnded || res.destroyed || res.socket?.destroyed) return;
+        try {
+          sendJson(res, status, payload);
+        } catch {
+          /* 对端已断开 */
+        }
+      };
       try {
         const url = new URL(req.url ?? '/', 'http://localhost');
         const m = this.match(req.method ?? '', url.pathname);
         if (!m) throw new HttpError(404, `no route: ${req.method} ${url.pathname}`);
         const body = await readJsonBody(req);
         const data = await m.route.handler(m.params, body, req, res);
-        if (!res.headersSent) sendJson(res, 200, { ok: true, data });
+        reply(200, { ok: true, data });
       } catch (e) {
-        if (!res.headersSent) {
-          const status = e instanceof HttpError ? e.status : 500;
-          sendJson(res, status, { ok: false, error: (e as Error).message ?? String(e) });
-        }
+        const status = e instanceof HttpError ? e.status : 500;
+        reply(status, { ok: false, error: (e as Error).message ?? String(e) });
       }
     });
     return new Promise((resolve) => {

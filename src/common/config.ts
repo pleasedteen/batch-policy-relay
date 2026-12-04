@@ -19,6 +19,8 @@ export const config = {
   publisherTickMs: Number(process.env.PUBLISHER_TICK_MS ?? 250),
   /** 单通道最多在途包数（滑动窗口） */
   maxInflightPerChannel: Number(process.env.MAX_INFLIGHT ?? 4),
+  /** 一次合并投递请求最多携带的逻辑包数（运输层合并，不改包边界） */
+  shipmentMaxPackets: Number(process.env.SHIPMENT_MAX_PACKETS ?? 8),
 };
 
 export function serviceDir(name: string): string {

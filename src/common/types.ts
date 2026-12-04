@@ -75,3 +75,22 @@ export interface ApiErr {
   error: string;
 }
 export type ApiResp<T> = ApiOk<T> | ApiErr;
+
+/**
+ * 合并投递（shipment）中单个逻辑包的回执。
+ * 发送端只据 packetAccepted===true 清理对应包；buffered/坏包都保持在途。
+ */
+export interface PacketReceipt {
+  packetKey: string;
+  duplicate: boolean;
+  newlyAccepted: number;
+  watermark: number;
+  packetAccepted: boolean;
+  /** 坏包等原因被接收端拒收（同批其他包不受影响，仍整包入账） */
+  error?: string;
+}
+
+/** 一次合并投递请求的响应：逐包回执，顺序与请求内包顺序无关，按 packetKey 对应 */
+export interface ShipmentAck {
+  results: PacketReceipt[];
+}

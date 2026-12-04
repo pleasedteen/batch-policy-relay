@@ -76,6 +76,13 @@ router.add('GET', '/channels/:channel/pending', (params) => ({
 /** 有界性自检：查询计划 + 续传探测平均耗时（不随历史/积压线性增长） */
 router.add('GET', '/debug/plans', () => ({ plans: store.queryPlans() }));
 
+/** 验证用：转发端包清单（含 packetKey / 边界 / 状态），可核对包边界不被运输层合并改变 */
+router.add('GET', '/debug/packets', (_p, _body, req) => {
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  const channel = url.searchParams.get('channel') ?? undefined;
+  return store.listPackets(channel);
+});
+
 /** 故障夹具：ACK 黑洞开关，确定性制造在途包；关闭时重置退避立即续投 */
 router.add('POST', '/debug/blackhole', (_p, body: { on: boolean }) => {
   loop.blackhole = body?.on === true;
