@@ -15,8 +15,15 @@ export class SenderLoop {
   private running = false;
   /** 故障夹具：开启后所有投递强制失败，确定性制造在途包（模拟 ACK 黑洞） */
   blackhole = false;
+  /** 通道级故障夹具：仅这些通道的投递强制失败（迁移验证用，不影响其他通道） */
+  private channelBlackhole = new Set<string>();
 
   constructor(private store: ForwarderStore) {}
+
+  setChannelBlackhole(channel: string, on: boolean): void {
+    if (on) this.channelBlackhole.add(channel);
+    else this.channelBlackhole.delete(channel);
+  }
 
   start(): void {
     if (this.timer) return;
@@ -53,14 +60,18 @@ export class SenderLoop {
   }
 
   private async deliver(pkt: PacketWithRecords): Promise<void> {
-    if (this.blackhole) {
-      this.store.markAttempt(pkt.id, Date.now() + 500, 'fault-injection: blackhole (ACK 丢失夹具)');
+    const route = this.store.getRoute(pkt.channel);
+    if (this.blackhole || this.channelBlackhole.has(pkt.channel)) {
+      const scope = this.channelBlackhole.has(pkt.channel) && !this.blackhole
+        ? `channel-blackhole: ${pkt.channel}`
+        : 'blackhole (ACK 丢失夹具)';
+      this.store.markAttempt(pkt.id, Date.now() + 500, `fault-injection: ${scope}`);
       return;
     }
     try {
       const resp = await httpCall<AckResp>(
         'POST',
-        config.receiverPort,
+        route.port,
         '/packets',
         {
           packetKey: pkt.packetKey,
@@ -72,6 +83,7 @@ export class SenderLoop {
           records: pkt.records,
         },
         4000,
+        route.host,
       );
       if (!resp.packetAccepted) {
         // 接收端只把包缓冲了下来（前序缺口未补齐）：保持在途，稍后重试，绝不当作已确认

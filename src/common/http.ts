@@ -95,19 +95,21 @@ export function readJsonBody(req: IncomingMessage): Promise<any> {
   });
 }
 
-/** 带统一超时的 HTTP 客户端，仅依赖 Node 内置模块 */
+/** 带统一超时的 HTTP 客户端，仅依赖 Node 内置模块；host 缺省走 127.0.0.1（本地三端约定） */
 export async function httpCall<T = any>(
   method: string,
   port: number,
   path: string,
   body?: unknown,
   timeoutMs = 5000,
+  host?: string,
 ): Promise<T> {
   const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
   return new Promise<T>((resolve, reject) => {
     const req = httpRequest(
       {
         method,
+        host: host ?? '127.0.0.1',
         port,
         path,
         headers: payload ? { 'content-type': 'application/json', 'content-length': payload.length } : {},

@@ -31,8 +31,56 @@ CREATE TABLE IF NOT EXISTS channel_state (
   channel   TEXT PRIMARY KEY,
   watermark INTEGER NOT NULL            -- 已连续收下的最大 seq
 );
+-- 按通道迁移围栏：某通道完成交接后，旧端对该通道的一切整包投递一律拒绝（迟到包不得入账）
+CREATE TABLE IF NOT EXISTS channel_fences (
+  channel          TEXT PRIMARY KEY,
+  migration_key    TEXT NOT NULL,
+  state            TEXT NOT NULL,       -- fenced
+  source_watermark INTEGER NOT NULL DEFAULT 0,
+  accepted_count   INTEGER NOT NULL DEFAULT 0,
+  packet_count     INTEGER NOT NULL DEFAULT 0,
+  fenced_at        INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_packets_pending ON packets(channel, firstSeq) WHERE state='buffered';
+CREATE INDEX IF NOT EXISTS idx_packets_accepted_keyset
+  ON packets(channel, state, firstSeq, packetKey);
 `;
+
+/** 通道已在旧端围栏：/packets 必须以 409 拒绝，且绝不写库 */
+export class FencedChannelError extends Error {
+  constructor(
+    public migrationKey: string,
+    public watermark: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'FencedChannelError';
+  }
+}
+
+/** 迁移复制用的完整原包（元数据保持原 packetKey/规格版本/边界，records 为该键在 accepted 中的负载归属） */
+export interface ExportPacket {
+  packetKey: string;
+  channel: string;
+  specVersion: number;
+  firstSeq: number;
+  lastSeq: number;
+  seqs: number[];
+  records: { seq: number; payload: string }[];
+}
+
+export interface Manifest {
+  channel: string;
+  watermark: number;
+  acceptedCount: number;
+  fenced: boolean;
+  migrationKey: string | null;
+  packets: {
+    packetKey: string; specVersion: number; firstSeq: number; lastSeq: number;
+    seqs: number[]; state: string;
+  }[];
+  records: { seq: number; payload: string; packetKey: string }[];
+}
 
 export interface InboundPacket {
   packetKey: string;
@@ -69,6 +117,36 @@ export class ReceiverStore {
     'SELECT seq, payload FROM buffered_records WHERE packetKey=? ORDER BY seq',
   );
   private pDelBuffered = this.db.prepare('DELETE FROM buffered_records WHERE packetKey=?');
+  private pGetFence = this.db.prepare('SELECT * FROM channel_fences WHERE channel=?');
+  private pUpsertFence = this.db.prepare(
+    `INSERT INTO channel_fences(channel, migration_key, state, source_watermark, accepted_count, packet_count, fenced_at)
+     VALUES(?,?, 'fenced', ?,?,?,?)
+     ON CONFLICT(channel) DO UPDATE SET migration_key=excluded.migration_key, state='fenced',
+       source_watermark=excluded.source_watermark, accepted_count=excluded.accepted_count,
+       packet_count=excluded.packet_count, fenced_at=excluded.fenced_at`,
+  );
+  private pAcceptedCount = this.db.prepare('SELECT COUNT(*) c FROM accepted WHERE channel=?');
+  private pAcceptedPackets = this.db.prepare(
+    "SELECT COUNT(*) c FROM packets WHERE channel=? AND state='accepted'",
+  );
+  private pExportPage = this.db.prepare(
+    `SELECT packetKey, channel, specVersion, firstSeq, lastSeq, seqs FROM packets
+     WHERE channel=? AND state='accepted'
+       AND (firstSeq > ? OR (firstSeq = ? AND packetKey > ?))
+     ORDER BY firstSeq, packetKey LIMIT ?`,
+  );
+  private pRecsByKey = this.db.prepare(
+    'SELECT seq, payload FROM accepted WHERE channel=? AND packetKey=? ORDER BY seq',
+  );
+  private pAllAccepted = this.db.prepare(
+    'SELECT seq, payload, packetKey FROM accepted WHERE channel=? ORDER BY seq',
+  );
+  private pAllPacketMeta = this.db.prepare(
+    'SELECT packetKey, specVersion, firstSeq, lastSeq, seqs, state FROM packets WHERE channel=? ORDER BY firstSeq, packetKey',
+  );
+  private pMaxContiguous = this.db.prepare(
+    'SELECT seq FROM accepted WHERE channel=? ORDER BY seq',
+  );
 
   constructor() {
     // db 已在字段声明处初始化
@@ -101,6 +179,16 @@ export class ReceiverStore {
   }
 
   private doIngest(p: InboundPacket, now: number) {
+    // 迁移围栏优先于一切裁决：交接后迟到/重试包在旧端一律拒绝，绝不入账
+    const fence = this.pGetFence.get(p.channel) as
+      | { migration_key: string; source_watermark: number } | undefined;
+    if (fence) {
+      throw new FencedChannelError(
+        fence.migration_key,
+        fence.source_watermark,
+        `通道 ${p.channel} 已迁移（migration=${fence.migration_key}），旧端已围栏，拒绝整包 ${p.packetKey}`,
+      );
+    }
     const seen = this.pSelectPacket.get(p.packetKey);
     const wm = this.watermark(p.channel);
 
@@ -236,6 +324,147 @@ export class ReceiverStore {
           .all(limit)) as { channel: string; seq: number; payload: string; packetKey: string }[];
     for (const r of rows) (out[r.channel] ??= []).push({ seq: r.seq, payload: r.payload, packetKey: r.packetKey });
     return out;
+  }
+
+  // ===================== 按通道迁移：旧端围栏 / 历史导出 / 新端快照导入 / 核对清单 =====================
+
+  /**
+   * 旧端围栏：持久化后，该通道的 /packets 全部拒绝（含未知新包与旧包重试）。
+   * 围栏与水位/计数在同一事务内读出，返回交接时刻的权威边界。幂等（重复围栏返回现状）。
+   */
+  fenceChannel(channel: string, migrationKey: string): {
+    fenced: true; changed: boolean; migrationKey: string; watermark: number; accepted: number; packets: number;
+  } {
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existed = this.pGetFence.get(channel) as { migration_key: string } | undefined;
+      const wm = this.watermark(channel);
+      const accepted = Number((this.pAcceptedCount.get(channel) as { c: number }).c);
+      const packets = Number((this.pAcceptedPackets.get(channel) as { c: number }).c);
+      this.pUpsertFence.run(channel, migrationKey, wm, accepted, packets, now);
+      this.db.exec('COMMIT');
+      return {
+        fenced: true,
+        changed: !existed || existed.migration_key !== migrationKey,
+        migrationKey, watermark: wm, accepted, packets,
+      };
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  migrationStatus(channel: string) {
+    const fence = this.pGetFence.get(channel) as
+      | { channel: string; migration_key: string; state: string; source_watermark: number;
+          accepted_count: number; packet_count: number; fenced_at: number } | undefined;
+    return {
+      channel,
+      watermark: this.watermark(channel),
+      fenced: fence?.state === 'fenced',
+      migrationKey: fence?.migration_key ?? null,
+      fence: fence ?? null,
+    };
+  }
+
+  /**
+   * 键集分页导出“已完整收下”的原包历史（state='accepted'），保持原 packetKey/规格版本/序号边界。
+   * 游标按 (firstSeq, packetKey)，调用方从上一页最后一行回传；复制期间旧端可继续收包。
+   */
+  exportChannel(
+    channel: string,
+    cursor: { firstSeq: number; packetKey: string } | null,
+    limit = 100,
+  ): { channel: string; nextCursor: { firstSeq: number; packetKey: string } | null; packets: ExportPacket[] } {
+    const pageSize = Math.min(500, Math.max(1, Math.floor(limit) || 100));
+    const cf = cursor?.firstSeq ?? 0;
+    const ck = cursor?.packetKey ?? '';
+    const rows = this.pExportPage.all(channel, cf, cf, ck, pageSize) as
+      { packetKey: string; channel: string; specVersion: number; firstSeq: number; lastSeq: number; seqs: string }[];
+    const packets: ExportPacket[] = rows.map((r) => ({
+      packetKey: r.packetKey,
+      channel: r.channel,
+      specVersion: r.specVersion,
+      firstSeq: r.firstSeq,
+      lastSeq: r.lastSeq,
+      seqs: JSON.parse(r.seqs) as number[],
+      records: this.pRecsByKey.all(channel, r.packetKey) as { seq: number; payload: string }[],
+    }));
+    const last = rows.at(-1);
+    return {
+      channel,
+      packets,
+      nextCursor: last ? { firstSeq: last.firstSeq, packetKey: last.packetKey } : null,
+    };
+  }
+
+  /**
+   * 新端快照导入：按原包键幂等落库（INSERT OR IGNORE），记录负载归属保持原 packetKey。
+   * 单事务一页；重复推送/进程重启后重放整页都不会产生重复或错位。导入后重算连续水位。
+   */
+  importSnapshot(
+    migrationKey: string,
+    channel: string,
+    packets: ExportPacket[],
+  ): { migrationKey: string; channel: string; packets: number; recordsImported: number; watermark: number } {
+    if (!Array.isArray(packets)) throw new Error('packets must be an array');
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      let recordsImported = 0;
+      for (const p of packets) {
+        if (!p.packetKey || !p.channel || !Array.isArray(p.seqs) || !Array.isArray(p.records)) {
+          throw new Error('malformed export packet');
+        }
+        this.pInsertPacket.run(
+          p.packetKey, p.channel, p.firstSeq, p.lastSeq, JSON.stringify(p.seqs),
+          p.specVersion, 'accepted', now,
+        );
+        for (const r of p.records) {
+          const info = this.pInsertAccepted.run(p.channel, r.seq, p.packetKey, r.payload, now);
+          recordsImported += Number(info.changes ?? 0);
+        }
+      }
+      const wm = this.recomputeWatermark(channel);
+      this.db.exec('COMMIT');
+      return { migrationKey, channel, packets: packets.length, recordsImported, watermark: wm };
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  /** 以 accepted 表为准重算通道连续水位（最长 1..wm 前缀），只增不减 */
+  private recomputeWatermark(channel: string): number {
+    const rows = this.pMaxContiguous.all(channel) as { seq: number }[];
+    let wm = 0;
+    for (const r of rows) {
+      if (r.seq === wm + 1) wm = r.seq;
+      else if (r.seq > wm + 1) break;
+    }
+    const cur = this.watermark(channel);
+    const next = Math.max(cur, wm);
+    if (next !== cur) this.pUpsertState.run(channel, next);
+    return next;
+  }
+
+  /** 迁移核对清单：权威记录 + 原包元数据 + 围栏状态，供迁移管理器逐项比对 */
+  manifest(channel: string): Manifest {
+    const records = this.pAllAccepted.all(channel) as Manifest['records'];
+    const packets = (this.pAllPacketMeta.all(channel) as
+      { packetKey: string; specVersion: number; firstSeq: number; lastSeq: number; seqs: string; state: string }[])
+      .map((p) => ({ ...p, seqs: JSON.parse(p.seqs) as number[] }));
+    const st = this.migrationStatus(channel);
+    return {
+      channel,
+      watermark: st.watermark,
+      acceptedCount: records.length,
+      fenced: st.fenced,
+      migrationKey: st.migrationKey,
+      packets,
+      records,
+    };
   }
 }
 

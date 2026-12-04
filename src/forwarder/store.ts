@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { openDb } from '../common/config.ts';
+import { openDb, config } from '../common/config.ts';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS channels (
@@ -52,6 +52,39 @@ CREATE INDEX IF NOT EXISTS idx_packets_channel_state
 CREATE INDEX IF NOT EXISTS idx_packets_due
   ON packets(state, next_send_at);
 CREATE INDEX IF NOT EXISTS idx_packet_recs_record ON packet_recs(record_id);
+-- 按通道的接收端路由：未迁移通道缺省走 config.receiverPort（旧端），迁移交接事务里原子切换
+CREATE TABLE IF NOT EXISTS channel_routes (
+  channel     TEXT PRIMARY KEY,
+  host        TEXT NOT NULL DEFAULT '127.0.0.1',
+  port        INTEGER NOT NULL,
+  epoch       INTEGER NOT NULL DEFAULT 0,
+  updated_at  INTEGER NOT NULL
+);
+-- 按通道迁移状态机：全部阶段持久化，转发端/任一端重启后由 MigrationManager 接着推进
+CREATE TABLE IF NOT EXISTS migrations (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  migration_key      TEXT NOT NULL UNIQUE,
+  channel            TEXT NOT NULL,
+  source_host        TEXT NOT NULL,
+  source_port        INTEGER NOT NULL,
+  target_host        TEXT NOT NULL,
+  target_port        INTEGER NOT NULL,
+  phase              TEXT NOT NULL,          -- copying|fencing|final_copy|switching|verifying|done|failed
+  copy_packets       INTEGER NOT NULL DEFAULT 0,
+  copy_records       INTEGER NOT NULL DEFAULT 0,
+  copy_watermark     INTEGER NOT NULL DEFAULT 0,
+  source_watermark   INTEGER,
+  source_accepted    INTEGER,
+  source_packets     INTEGER,
+  cutover_superseded INTEGER NOT NULL DEFAULT 0,
+  verified           INTEGER NOT NULL DEFAULT 0,
+  verify_detail      TEXT,
+  error              TEXT,
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL,
+  finished_at        INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_migrations_channel ON migrations(channel, id);
 `;
 
 export interface ChannelRow {
@@ -192,6 +225,99 @@ export class ForwarderStore {
 
   listChannels(): ChannelRow[] {
     return this.pListChannels.all() as unknown as ChannelRow[];
+  }
+
+  // ---- 按通道接收端路由（迁移） ----
+
+  private pGetRoute = this.db.prepare('SELECT * FROM channel_routes WHERE channel=?');
+
+  /** 通道当前投递端点：无路由行时回落到全局 RECEIVER_PORT（迁移前的旧端） */
+  getRoute(channel: string): { host: string; port: number; epoch: number } {
+    const row = this.pGetRoute.get(channel) as
+      | { host: string; port: number; epoch: number } | undefined;
+    if (row) return { host: row.host, port: row.port, epoch: row.epoch };
+    return { host: '127.0.0.1', port: config.receiverPort, epoch: 0 };
+  }
+
+  listRoutes(): Record<string, { host: string; port: number; epoch: number }> {
+    const rows = this.db.prepare('SELECT channel, host, port, epoch FROM channel_routes').all() as
+      { channel: string; host: string; port: number; epoch: number }[];
+    const out: Record<string, { host: string; port: number; epoch: number }> = {};
+    for (const r of rows) out[r.channel] = { host: r.host, port: r.port, epoch: r.epoch };
+    return out;
+  }
+
+  /** 迁移交接事务内调用：原子切换路由并返回新 epoch（与作废旧在途包、迁移阶段推进同一事务） */
+  switchRouteTx(
+    channel: string,
+    host: string,
+    port: number,
+    now: number,
+  ): number {
+    this.db
+      .prepare(
+        `INSERT INTO channel_routes(channel, host, port, epoch, updated_at) VALUES(?,?,?,1,?)
+         ON CONFLICT(channel) DO UPDATE SET host=excluded.host, port=excluded.port,
+           epoch=channel_routes.epoch+1, updated_at=excluded.updated_at`,
+      )
+      .run(channel, host, port, now);
+    return Number((this.pGetRoute.get(channel) as { epoch: number }).epoch);
+  }
+
+  /** 每通道只增计数器给出的最大已分配 seq（= 该通道有史以来写入的最后一条序号） */
+  maxAssignedSeq(channel: string): number {
+    const row = this.pGetCounter.get(channel) as { next_seq: number } | undefined;
+    if (row) return row.next_seq - 1;
+    return Number((this.pMaxSeq.get(channel) as { m: number | null }).m ?? 0);
+  }
+
+  /** 某通道是否已收敛：盘上无水位之上记录、无在途包（迁移 verifying 阶段判定） */
+  converged(channel: string): { pending: number; inflight: number } {
+    const pending = Number(
+      (this.db
+        .prepare(
+          `SELECT COUNT(*) c FROM records r
+           WHERE r.channel=? AND r.seq>(SELECT watermark FROM channels WHERE channel=r.channel)`,
+        )
+        .get(channel) as { c: number }).c,
+    );
+    return { pending, inflight: this.inflightCount(channel) };
+  }
+
+  /** 故障夹具：仅重置某通道在途包退避（通道级黑洞关闭时用） */
+  rearmChannelInflight(channel: string, now: number): number {
+    const info = this.db
+      .prepare(
+        "UPDATE packets SET next_send_at=?, attempts=0, last_error=NULL, updated_at=? WHERE channel=? AND state='inflight'",
+      )
+      .run(now, now, channel);
+    return Number(info.changes ?? 0);
+  }
+
+  /** 排查/核对用：某通道当前在途包（含完整记录），可用于交接后构造迟到包探针 */
+  listInflightWithRecords(channel: string): PacketWithRecords[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, packet_key, channel, spec_version, first_seq, last_seq
+         FROM packets WHERE channel=? AND state='inflight' ORDER BY first_seq`,
+      )
+      .all(channel) as {
+      id: number; packet_key: string; channel: string; spec_version: number;
+      first_seq: number; last_seq: number;
+    }[];
+    return rows.map((row) => {
+      const recs = this.pRecsOfPacket.all(row.id) as { seq: number; payload: string }[];
+      return {
+        id: row.id,
+        packetKey: row.packet_key,
+        channel: row.channel,
+        specVersion: row.spec_version,
+        firstSeq: row.first_seq,
+        lastSeq: row.last_seq,
+        seqs: recs.map((r) => r.seq),
+        records: recs,
+      };
+    });
   }
 
   /**

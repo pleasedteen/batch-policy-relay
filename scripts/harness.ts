@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { createServer } from 'node:net';
 import { rmSync, mkdirSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { httpCall } from '../src/common/http.ts';
@@ -20,6 +21,46 @@ export interface Ports {
 
 /** 以独立数据目录与端口拉起一个服务进程（tsx 直跑 TS） */
 const liveHandles: ServiceHandle[] = [];
+
+export interface CustomServiceOptions {
+  label: string;
+  /** src 下的入口目录名，如 'receiver' -> src/receiver/server.ts */
+  entryName: string;
+  port: number;
+  rootDataDir: string;
+  /** 数据子目录名（默认与 entryName 相同；第二个接收端可用 'receiver-new'） */
+  dataDirName?: string;
+  tickMs?: number;
+  /** 覆盖/追加的环境变量（端口变量按服务端约定传入） */
+  extraEnv?: Record<string, string>;
+}
+
+/** 通用拉起：可在同一机器上跑同一服务的多个实例（不同端口 + 不同数据子目录） */
+export function startCustomService(opts: CustomServiceOptions): ServiceHandle {
+  const dataDirName = opts.dataDirName ?? opts.entryName;
+  const dataDir = join(opts.rootDataDir, dataDirName);
+  const logFile = join(opts.rootDataDir, `${opts.label}.log`);
+  mkdirSync(dataDir, { recursive: true });
+  const entry = join(process.cwd(), 'src', opts.entryName, 'server.ts');
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    DATA_DIR: opts.rootDataDir,
+    FORWARDER_TICK_MS: String(opts.tickMs ?? 80),
+    PUBLISHER_TICK_MS: String(opts.tickMs ?? 80),
+    MAX_INFLIGHT: '8',
+    NODE_NO_WARNINGS: '1',
+    ...opts.extraEnv,
+  };
+  const out = openSync(logFile, 'a');
+  const proc = spawn(process.execPath, ['--import', 'tsx', entry], {
+    env,
+    stdio: ['ignore', out, out],
+    detached: false,
+  });
+  const handle: ServiceHandle = { name: opts.label, port: opts.port, proc, dataDir, logFile, logs: logFile };
+  liveHandles.push(handle);
+  return handle;
+}
 
 export function startService(
   name: 'receiver' | 'forwarder' | 'publisher',
@@ -96,6 +137,28 @@ export async function stopService(handle: ServiceHandle, timeoutMs = 5000): Prom
     await sleep(50);
   }
   handle.proc.kill('SIGKILL');
+}
+
+/** 模拟进程崩溃：SIGKILL 立即结束（不走优雅关闭），返回退出 Promise */
+export function crashService(handle: ServiceHandle): Promise<void> {
+  if (handle.proc.exitCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    handle.proc.once('exit', () => resolve());
+    handle.proc.kill('SIGKILL');
+    setTimeout(resolve, 3000); // 兜底，避免极端情况下挂起测试
+  });
+}
+
+/** 找一个当前空闲的 TCP 端口（仅用于本地验证脚本隔离） */
+export function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      srv.close(() => resolve(typeof addr === 'object' && addr ? addr.port : 0));
+    });
+    srv.on('error', reject);
+  });
 }
 
 export function sleep(ms: number): Promise<void> {

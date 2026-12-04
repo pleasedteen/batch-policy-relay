@@ -27,6 +27,30 @@ export function serviceDir(name: string): string {
   return dir;
 }
 
+/** 解析值班参数里的接收端端点：`host:port`、`port`（默认 127.0.0.1）或 `http://host:port` */
+export function parseEndpoint(text: string): { host: string; port: number } {
+  let s = text.trim();
+  if (/^https?:\/\//.test(s)) s = new URL(s).host;
+  if (s.includes(':')) {
+    const [host, portStr] = s.split(':');
+    const port = Number(portStr);
+    if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
+      throw new Error(`非法端点 ${text}，应为 host:port`);
+    }
+    return { host, port };
+  }
+  const port = Number(s);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    throw new Error(`非法端点 ${text}，应为 host:port 或端口号`);
+  }
+  return { host: '127.0.0.1', port };
+}
+
+/** 端点的可展示字符串 */
+export function endpointText(e: { host: string; port: number }): string {
+  return `${e.host}:${e.port}`;
+}
+
 export function openDb(name: string, schemaSql: string): DatabaseSync {
   const dir = serviceDir(name);
   const file = join(dir, `${name}.sqlite`);

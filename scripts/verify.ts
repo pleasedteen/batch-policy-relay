@@ -1,6 +1,6 @@
 /**
  * 一键验证（npm run verify）：在独立 data 目录与端口上拉起三端，
- * 跑完 6 个带故障夹具的阶段并输出可读报告，目标 80 秒内完成（依赖安装时间另计）。
+ * 跑完 7 个带故障夹具的阶段并输出可读报告，目标 80 秒内完成（依赖安装时间另计）。
  *
  * 阶段：
  *  1. 基础语义：先落盘、凑满一包、手动 flush 尾部；不丢不重不乱序
@@ -9,14 +9,17 @@
  *  4. 三端独立重启：恢复后继续发布/回退/投递
  *  5. 回退：已切换服务回到各自发布前规格
  *  6. 有界性：续传位置检查不随历史/积压线性增长（EXPLAIN + 千条积压实测）
+ *  7. 按通道迁移接收端：历史复制/旧端围栏/原子交接/四项核对/迟到拒绝/新端重启
+ *
+ * 更完整的迁移故障矩阵（含迁移中 SIGKILL 旧端/新端/转发端）见 npm run verify:migrate。
  */
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { httpCall } from '../src/common/http.ts';
 import {
-  startService, stopService, waitHealthy, waitFor, sleep, freshDir,
-  type Ports,
+  startService, startCustomService, stopService, waitHealthy, waitFor, sleep, freshDir,
+  type Ports, type ServiceHandle,
 } from './harness.ts';
 
 const PORTS: Ports = { receiver: 8101, forwarder: 8102, publisher: 8103 };
@@ -40,9 +43,12 @@ interface RecvStats {
   channels: { channel: string; watermark: number; accepted: number; bufferedPackets: number }[];
   totalAccepted: number;
 }
+interface FwdChannel {
+  channel: string; specVersion: number; batchSize: number; watermark: number;
+  pendingRecords: number; inflightPackets: number; supersededPackets: number; ackedPackets: number;
+}
 interface FwdStats {
-  channels: { channel: string; specVersion: number; batchSize: number; watermark: number;
-    pendingRecords: number; inflightPackets: number; supersededPackets: number; ackedPackets: number }[];
+  channels: FwdChannel[];
 }
 interface DumpRow { seq: number; payload: string; packetKey: string }
 
@@ -177,7 +183,15 @@ async function main(): Promise<void> {
   process.stdout.write('  [夹具] receiver 已恢复\n');
   // 共 11 条（3 条 v1 + 8 条按 size=2 重组）；黑洞恢复后整包与尾部在同一批重试中一起收敛
   await expectAccepted('delta', 11, 'd', '宕机切换后全部收敛');
-  check('宕机恢复后无残留尾部（随重试一并送达）', (await fwdChannel('delta')).pendingRecords === 0);
+  // 接收端水位先到齐，转发端处理最后一个 ACK、推进水位并清理记录可能差一个节拍，等待盘上收敛
+  let deltaSettled: FwdChannel | undefined;
+  await waitFor('delta 转发端无残留尾部', async () => {
+    deltaSettled = await fwdChannel('delta');
+    return deltaSettled.pendingRecords === 0 && deltaSettled.inflightPackets === 0;
+  }, 10000);
+  check('宕机恢复后无残留尾部（随重试一并送达）',
+    (deltaSettled as FwdChannel).pendingRecords === 0,
+    `pending=${(deltaSettled as FwdChannel).pendingRecords}, inflight=${(deltaSettled as FwdChannel).inflightPackets}`);
   const deltaRows = await acceptedOf('delta', 50);
   check('delta 全部 11 条按序不重（含宕机期间新写 5 条）',
     deltaRows.length === 11 && deltaRows.every((r, i) => r.seq === i + 1),
@@ -295,6 +309,78 @@ async function main(): Promise<void> {
   await waitFor('forwarder 盘上 heavy2 记录全部清空', async () =>
     (await fwdChannel('heavy2')).pendingRecords === 0 && (await fwdChannel('heavy2')).inflightPackets === 0, 20000);
 
+  // ---------- 阶段 7：按通道迁移接收端 ----------
+  section('阶段 7 按通道迁移：历史复制 → 旧端围栏 → 原子交接 → 四项核对 → 迟到拒绝 → 新端重启');
+  const MIG_NEW_PORT = 8105;
+  let migReceiver: ServiceHandle = startCustomService({
+    label: 'receiver-mig', entryName: 'receiver', port: MIG_NEW_PORT,
+    rootDataDir: ROOT, dataDirName: 'receiver-mig', tickMs: 80,
+    extraEnv: { RECEIVER_PORT: String(MIG_NEW_PORT), DATA_DIR: join(ROOT, 'receiver-mig-root') },
+  });
+  await waitHealthy(migReceiver);
+  await register('mig7', 'g4', 3);
+  await send('mig7', 8, 'm7'); // 3+3 整包 + 尾部 2
+  await expectAccepted('mig7', 6, 'm7', '迁移前整包');
+  await post(F, '/channels/mig7/flush', {});
+  await expectAccepted('mig7', 8, 'm7', '迁移前 flush 尾部');
+
+  // 经转发端迁移 API 创建指定通道迁移（与值班 CLI `migrate` 同一状态机），轮询到终态
+  const migCreated = await post<{ migrationKey: string }>(F, '/migrations', {
+    channel: 'mig7',
+    source: `127.0.0.1:${R}`,
+    target: `127.0.0.1:${MIG_NEW_PORT}`,
+  });
+  let migRow: any;
+  await waitFor(`迁移 ${migCreated.migrationKey} 完成`, async () => {
+    migRow = await get<any>(F, `/migrations/${encodeURIComponent(migCreated.migrationKey)}`);
+    return migRow.phase === 'done' || migRow.phase === 'failed';
+  }, 30000, 100);
+  check('阶段7 迁移状态机 done 且核对全过（原包键/边界/规格版本/负载归属）',
+    migRow.phase === 'done' && migRow.verified === true && migRow.verifyDetail?.allPassed === true,
+    `phase=${migRow.phase}, failed=${migRow.verifyDetail?.failedChecks.join('|') ?? migRow.error ?? '-'}`);
+  const migChecks = migRow.verifyDetail?.checks ?? {};
+  check('阶段7 七项核对全部为真', Object.values(migChecks).every(Boolean) && Object.keys(migChecks).length >= 7,
+    Object.entries(migChecks).map(([k, v]) => `${k}=${v ? 1 : 0}`).join(','));
+  await waitFor('新接收端 mig7 收下完整 8 条', async () => {
+    const s = await get<RecvStats>(MIG_NEW_PORT, '/stats');
+    return (s.channels.find((c) => c.channel === 'mig7')?.accepted ?? 0) === 8;
+  }, 15000);
+  const migDump = await get<Record<string, DumpRow[]>>(MIG_NEW_PORT, '/dump?channel=mig7&limit=50');
+  const migRows = migDump['mig7'] ?? [];
+  check('阶段7 新端可查完整已收历史且按序不重',
+    migRows.length === 8 && new Set(migRows.map((r) => r.seq)).size === 8
+    && migRows.every((r, i) => r.seq === i + 1), `accepted=${migRows.length}`);
+
+  // 交接后向旧端补发迟到包：必须 409 channel_fenced，旧端入账不变
+  const migProbe = await fetch(`http://127.0.0.1:${R}/packets`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      packetKey: 'stage7-late-packet', channel: 'mig7', specVersion: 1,
+      firstSeq: 9, lastSeq: 9, seqs: [9], records: [{ seq: 9, payload: 'late-after-cutover' }],
+    }),
+  });
+  const migProbeBody: any = await migProbe.json().catch(() => ({}));
+  check('阶段7 交接后迟到包在旧端被围栏拒绝（409 channel_fenced）',
+    migProbe.status === 409 && migProbeBody?.code === 'channel_fenced',
+    `status=${migProbe.status}, code=${migProbeBody?.code ?? '-'}`);
+  const oldMigCount = (await recvStats()).channels.find((c) => c.channel === 'mig7')?.accepted ?? 0;
+  check('阶段7 旧端 mig7 入账停在交接边界 8', oldMigCount === 8, `accepted=${oldMigCount}`);
+
+  // 新接收端重启：历史与迁移结果都在 SQLite，重启后可查
+  await stopService(migReceiver);
+  migReceiver = startCustomService({
+    label: 'receiver-mig', entryName: 'receiver', port: MIG_NEW_PORT,
+    rootDataDir: ROOT, dataDirName: 'receiver-mig', tickMs: 80,
+    extraEnv: { RECEIVER_PORT: String(MIG_NEW_PORT), DATA_DIR: join(ROOT, 'receiver-mig-root') },
+  });
+  await waitHealthy(migReceiver);
+  const migNewAfterRestart = (await get<RecvStats>(MIG_NEW_PORT, '/stats'))
+    .channels.find((c) => c.channel === 'mig7')?.accepted ?? 0;
+  check('阶段7 新接收端重启后 8 条历史仍完整可查', migNewAfterRestart === 8, `accepted=${migNewAfterRestart}`);
+  const routes7 = await get<{ routes: Record<string, { port: number }> }>(F, '/routes');
+  check('阶段7 转发端 mig7 路由已切到新接收端', routes7.routes.mig7?.port === MIG_NEW_PORT,
+    `route=${routes7.routes.mig7?.port ?? 'default'}`);
+
   // ---------- 总验收 ----------
   section('最终一致性总检');
   const finalRecv = await recvStats();
@@ -325,12 +411,14 @@ async function main(): Promise<void> {
   process.stdout.write(`日志目录: ${ROOT}\n`);
   if (pass !== checks.length) {
     process.stdout.write('\n失败项相关日志：\n');
-    for (const h of [receiver4, forwarder3, publisher2]) {
+    for (const h of [receiver4, forwarder3, publisher2, migReceiver]) {
       process.stdout.write(`--- ${h.name} (${h.logFile}) ---\n`);
       process.stdout.write(readFileSync(h.logFile, 'utf8').split('\n').slice(-15).join('\n') + '\n');
     }
   }
-  await Promise.allSettled([stopService(receiver4), stopService(forwarder3), stopService(publisher2)]);
+  await Promise.allSettled([
+    stopService(receiver4), stopService(forwarder3), stopService(publisher2), stopService(migReceiver),
+  ]);
   process.exit(pass === checks.length ? 0 : 1);
 }
 
